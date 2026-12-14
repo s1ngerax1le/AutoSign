@@ -14,9 +14,11 @@ class App : Application() {
         super.onCreate()
         instance = this
 
-        // 全局崩溃异常捕获，防止 App 闪退
+        // 全局崩溃异常捕获并交还系统默认处理器，避免吞掉崩溃导致假死
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             Log.e("s1nger_Crash", "Uncaught exception in thread ${thread.name}: ${throwable.message}", throwable)
+            previousHandler?.uncaughtException(thread, throwable)
         }
     }
 }

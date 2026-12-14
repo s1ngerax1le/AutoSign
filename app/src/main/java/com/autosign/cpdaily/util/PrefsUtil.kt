@@ -2,8 +2,21 @@ package com.autosign.cpdaily.util
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import android.util.Log
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 object PrefsUtil {
+    private const val TAG = "PrefsUtil"
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val PIN_KEY_ALIAS = "autosign_pin_aes_key"
+    private const val PIN_ENC_PREFIX = "enc:"
     private const val PREF_NAME = "autosign_prefs"
     private const val KEY_PIN = "key_pin"
     private const val KEY_SIGN_HOUR = "key_sign_hour"
@@ -15,12 +28,76 @@ object PrefsUtil {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     }
 
+    private fun getOrCreatePinSecretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existingKey = keyStore.getKey(PIN_KEY_ALIAS, null) as? SecretKey
+        if (existingKey != null) return existingKey
+
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            PIN_KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    private fun encryptPin(plainPin: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreatePinSecretKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plainPin.toByteArray(Charsets.UTF_8))
+        val packed = ByteArray(1 + iv.size + ciphertext.size)
+        packed[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, packed, 1, iv.size)
+        System.arraycopy(ciphertext, 0, packed, 1 + iv.size, ciphertext.size)
+        return PIN_ENC_PREFIX + Base64.encodeToString(packed, Base64.NO_WRAP)
+    }
+
+    private fun decryptPin(encoded: String): String {
+        val packed = Base64.decode(encoded.removePrefix(PIN_ENC_PREFIX), Base64.NO_WRAP)
+        if (packed.isEmpty()) return ""
+        val ivLen = packed[0].toInt() and 0xFF
+        if (ivLen <= 0 || packed.size <= 1 + ivLen) return ""
+        val iv = packed.copyOfRange(1, 1 + ivLen)
+        val ciphertext = packed.copyOfRange(1 + ivLen, packed.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreatePinSecretKey(), GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+    }
+
     fun savePin(context: Context, pin: String) {
-        getPrefs(context).edit().putString(KEY_PIN, pin).apply()
+        if (pin.isEmpty()) {
+            getPrefs(context).edit().remove(KEY_PIN).apply()
+            return
+        }
+        val valueToStore = try {
+            encryptPin(pin)
+        } catch (e: Exception) {
+            Log.e(TAG, "Encrypt PIN failed: ${e.message}", e)
+            pin
+        }
+        getPrefs(context).edit().putString(KEY_PIN, valueToStore).apply()
     }
 
     fun getPin(context: Context): String {
-        return getPrefs(context).getString(KEY_PIN, "") ?: ""
+        val stored = getPrefs(context).getString(KEY_PIN, "") ?: ""
+        if (stored.isBlank()) return ""
+        if (!stored.startsWith(PIN_ENC_PREFIX)) {
+            // 透明将历史明文 PIN 升级为 Android Keystore AES/GCM 加密存储
+            savePin(context, stored)
+            return stored
+        }
+        return try {
+            decryptPin(stored)
+        } catch (e: Exception) {
+            Log.e(TAG, "Decrypt PIN failed: ${e.message}", e)
+            ""
+        }
     }
 
     fun saveSignTime(context: Context, hour: Int, minute: Int) {

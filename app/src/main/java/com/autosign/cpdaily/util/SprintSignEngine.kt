@@ -13,14 +13,14 @@ import kotlinx.coroutines.*
 import java.util.Calendar
 
 /**
- * 极速冲榜核心引擎 (SprintSignEngine)
+ * 极速冲榜核心引擎 V2 (SprintSignEngine)
  * 专为争夺今日校园排行榜第 1 名打造！
  *
- * 核心架构：
- * 1. 提前预热驻留 (T - 20s): 硬件级亮屏与秒级 PIN 解锁 -> GPS 预热锁定 -> 提前直达【辅导员通知】列表页驻留
- * 2. 06:30:00 准点秒杀发车: 06:30:00.000 毫秒级直接点击最新签到条目 (10ms)，100% 携带原生登录态秒进真实详情页
- * 3. 详情页极速击发流水线: 拍照签到 (50ms) -> 去拍照 (50ms) -> 相机快门 (100ms) -> 对勾确认 (50ms) -> 提交 (50ms)
- * 4. 彻底杜绝 URL 鉴权失效与“加载中...”死循环卡死；遇阻 3 秒即刻自愈降级至普通模式，绝无假成功！
+ * V2 架构核心提速与避坑机制：
+ * 1. T-25s 前置热身：常驻 Root Shell 管道预热 + PIN 解锁 + GPS/Fused 定位锁定 + 相机 HAL 预热 + 校园服务端对时。
+ * 2. WebView 预驻留：提前打开 stu/mobile/index.html 并预热 IAP 单点登录态，甚至提前点入今日详情页就位。
+ * 3. 06:30:00.020 准点双通道竞速：活跃 WebView 刷新/直入 + 40ms 合并式 PushSniffer 雷达并行抓链，淘汰 6 秒个推冷等。
+ * 4. 相机状态机防误触：解除无障碍包名限制后精准识别相机与预览态，取消音量键快门，一旦回到详情页立即熔断确认循环，杜绝误点“为何不能签到？”。
  */
 object SprintSignEngine {
     private const val TAG = "SprintSignEngine"
@@ -45,638 +45,862 @@ object SprintSignEngine {
     }
 
     /**
-     * 执行极速冲榜全流程
-     * @param isSimulation 是否为平时测试演练（演练模式不等待 06:30，测试预热直达与准星校准）
+     * 超短脉冲物理触控 (优先走无障碍 25ms 手势直注，降级走常驻 su 管道)
      */
-    suspend fun executeSprint(context: Context, isSimulation: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun fastTap(x: Int, y: Int, durationMs: Long = 25L): Boolean {
+        val service = SignAccessibilityService.instance
+        if (service != null) {
+            val ok = NonRootUtil.dispatchClickAsync(service, x.toFloat(), y.toFloat(), durationMs = durationMs)
+            if (ok) return true
+        }
+        RootUtil.tap(x, y)
+        return true
+    }
+
+    private fun findWebViewNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (root == null) return null
+        if (root.className?.toString()?.contains("WebView", ignoreCase = true) == true) {
+            return root
+        }
+        for (i in 0 until root.childCount) {
+            val found = findWebViewNode(root.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private suspend fun getHydratedRoot(): AccessibilityNodeInfo? {
+        val root = SignAccessibilityService.safeRootInActiveWindow()
+        if (root != null && root.packageName == "com.wisedu.cpdaily") {
+            val webView = findWebViewNode(root)
+            if (webView != null && webView.childCount == 0) {
+                withContext(Dispatchers.Main.immediate) {
+                    webView.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    webView.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS)
+                }
+                delay(80)
+                return SignAccessibilityService.safeRootInActiveWindow() ?: root
+            }
+        }
+        return root
+    }
+
+    private fun hasVisibleText(root: AccessibilityNodeInfo?, text: String): Boolean {
+        if (root == null) return false
+        if (root.findAccessibilityNodeInfosByText(text).any { it.isVisibleToUser }) return true
+        return findFirstNodeByKeywords(root, listOf(text)) != null
+    }
+
+    private fun hasAnyVisibleText(root: AccessibilityNodeInfo?, texts: List<String>): Boolean {
+        if (root == null) return false
+        return texts.any { hasVisibleText(root, it) }
+    }
+
+    private fun findFirstNodeByKeywords(root: AccessibilityNodeInfo?, keywords: List<String>): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val text = root.text?.toString() ?: ""
+        val desc = root.contentDescription?.toString() ?: ""
+        val viewId = root.viewIdResourceName ?: ""
+        if (root.isVisibleToUser) {
+            for (kw in keywords) {
+                if (text.contains(kw, ignoreCase = true) ||
+                    desc.contains(kw, ignoreCase = true) ||
+                    viewId.contains(kw, ignoreCase = true)
+                ) {
+                    return root
+                }
+            }
+        }
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            val found = findFirstNodeByKeywords(child, keywords)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun isOnSignDetailPage(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null || root.packageName != "com.wisedu.cpdaily") return false
+        if (hasAnyVisibleText(root, listOf("很遗憾", "页面找不到"))) return false
+        val hasBrowseBar = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/browse_title_bar").isNotEmpty()
+        val hasDetailTitle = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/tv_title").any {
+            val t = it.text?.toString() ?: ""
+            (t.contains("学生") || t.contains("每日签到") || t.contains("打卡")) && !t.contains("签到任务")
+        }
+        val hasDetailMarkers = hasAnyVisibleText(
+            root,
+            listOf("本专科学生每日签到打卡", "拍照签到", "定位中", "非签到时间", "已签到", "签到信息", "动态防伪条", "签到成功", "为何不能签到")
+        )
+        return hasDetailMarkers || (hasBrowseBar && hasDetailTitle)
+    }
+
+    private fun isOnSignListPage(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null || root.packageName != "com.wisedu.cpdaily") return false
+        val hasListTitle = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/tv_title").any {
+            it.text?.toString()?.contains("签到任务") == true
+        }
+        val hasTabs = hasAnyVisibleText(root, listOf("历史签到任务", "签到统计"))
+        return (hasListTitle || hasTabs) && !isOnSignDetailPage(root)
+    }
+
+    private fun isOnProblemPage(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null || root.packageName != "com.wisedu.cpdaily") return false
+        val titleProblem = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/tv_title").any {
+            it.text?.toString()?.contains("有问题") == true
+        }
+        return titleProblem || hasAnyVisibleText(root, listOf("签到遇到问题", "为什么会定位不准"))
+    }
+
+    private fun isThemeDialogPresent(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        return hasAnyVisibleText(root, listOf("去拍照", "拍照主题"))
+    }
+
+    private fun isInCameraScreen(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        val pkg = root.packageName?.toString() ?: ""
+        if (pkg.contains("camera", ignoreCase = true)) return true
+
+        if (pkg == "com.wisedu.cpdaily") {
+            if (root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/browse_title_bar").isNotEmpty() ||
+                root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/common_tab_layout").isNotEmpty() ||
+                findWebViewNode(root) != null ||
+                isOnSignDetailPage(root) ||
+                isOnSignListPage(root) ||
+                isOnProblemPage(root) ||
+                isThemeDialogPresent(root) ||
+                hasAnyVisibleText(root, listOf("很遗憾", "页面找不到", "智能客服"))
+            ) {
+                return false
+            }
+
+            if (SignAccessibilityService.lastWindowPackage == pkg) {
+                val cls = SignAccessibilityService.lastWindowClass
+                if (cls.contains("camera", ignoreCase = true) ||
+                    cls.contains("picture", ignoreCase = true) ||
+                    cls.contains("capture", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 执行极速冲榜 V2 全流程
+     * @param isSimulation 是否为平时演练（不等待 06:30）
+     * @param manageRecording 是否由本方法负责启停录屏（由 ForegroundService 调用时传 false 避免与兜底录屏冲突）
+     */
+    suspend fun executeSprint(
+        context: Context,
+        isSimulation: Boolean = false,
+        manageRecording: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
         val (width, height) = getRealDisplaySize(context)
-        val tagPrefix = if (isSimulation) "⚡ [极速演练]" else "👑 [极速冲榜]"
+        val tagPrefix = if (isSimulation) "⚡ [极速演练]" else "👑 [极速冲榜 V2]"
         SignAccessibilityService.log("$tagPrefix 引擎启动！屏幕物理标定: ${width}x${height}")
 
         val pin = PrefsUtil.getPin(context)
         val sprintStartTime = System.currentTimeMillis()
-        var needFallback = false
 
         try {
             SignAccessibilityService.isTaskRunning = true
 
-            // 启动打卡全流程自动高清录屏
-            if (PrefsUtil.isRecordScreenEnabled(context)) {
+            // 默认由 ForegroundService 统一控制录屏生命周期；若直接演练，则本地管理
+            if (manageRecording && PrefsUtil.isRecordScreenEnabled(context)) {
                 ScreenRecorder.startRecording(context)
             }
 
             // ==========================================
-            // 阶段 1: 提前唤醒与环境预热 (GPS 常驻 + PIN 解锁)
+            // 阶段 1: 常驻 su 预热 + 解锁 + GPS/相机 HAL/服务器对时并行预热
             // ==========================================
+            RootUtil.warmupShell()
+
             if (!isSimulation) {
-                SignAccessibilityService.log("🔓 [阶段 1/4] 硬件开屏与 PIN 秒级解锁...")
+                SignAccessibilityService.log("🔓 [阶段 1/5] 硬件开屏与 PIN 极速解锁...")
                 RootUtil.wakeAndUnlock(context, pin)
-
-                SignAccessibilityService.log("📡 [阶段 1/4] 硬件级高精度 GPS 芯片预热常驻...")
-                RootUtil.execCommand("pm grant com.autosign.cpdaily android.permission.ACCESS_FINE_LOCATION", context)
-                RootUtil.execCommand("pm grant com.autosign.cpdaily android.permission.ACCESS_COARSE_LOCATION", context)
-                GpsPrewarmer.startPrewarm(context)
-
-                SignAccessibilityService.log("🔥 [阶段 1/4] 启动今日校园前台暖机...")
-                RootUtil.launchCpdaily(context)
-                delay(1200)
-            } else {
-                SignAccessibilityService.log("📡 启动高精度 GPS 芯片预热常驻...")
-                RootUtil.execCommand("pm grant com.autosign.cpdaily android.permission.ACCESS_FINE_LOCATION", context)
-                RootUtil.execCommand("pm grant com.autosign.cpdaily android.permission.ACCESS_COARSE_LOCATION", context)
-                GpsPrewarmer.startPrewarm(context)
-                SignAccessibilityService.log("🔥 启动今日校园前台运行...")
-                RootUtil.launchCpdaily(context)
-                delay(800)
             }
+
+            val timeSyncJob = async { ServerTimeSync.syncOffset() }
+            GpsPrewarmer.startPrewarm(context)
+
+            SignAccessibilityService.log("📷 [阶段 1/5] 预热相机 HAL 与今日校园主进程...")
+            RootUtil.prewarmCameraHal(context)
+            delay(700)
+            RootUtil.launchCpdaily(context)
+            delay(1000)
 
             // 激活无障碍服务
             if (SignAccessibilityService.instance == null) {
                 SignAccessibilityService.log("⚠️ 激活无障碍辅助驱动...")
                 RootUtil.enableAccessibilityService()
-                delay(300)
+                val a11yStart = System.currentTimeMillis()
+                while (SignAccessibilityService.instance == null && System.currentTimeMillis() - a11yStart < 1500L) {
+                    delay(100)
+                }
             }
 
             // ==========================================
-            // 阶段 2: 前台暖机就位 (保持今日校园【讯息】活跃，推送服务随时就绪)
+            // 阶段 2: 提前打开签到微应用预驻留，完成 IAP 单点登录态与 WebView 初始化
             // ==========================================
-            SignAccessibilityService.log("🚀 [阶段 2/4] 极速切入【讯息】前台活跃位，推送雷达就绪...")
-            stationAtMessageTab(width, height)
+            SignAccessibilityService.log("🔥 [阶段 2/5] 预驻留签到微应用容器，提前完成 IAP 登录鉴权与 WebView 暖机...")
+            var warmedDetailEarly = false
+            if (!isSimulation) {
+                RootUtil.launchBrowsePage(PushSniffer.DEFAULT_BASE_SIGN_URL)
+                val listReady = waitForSignListOrDetailReady(timeoutMs = 6000L)
+                if (listReady) {
+                    val curRoot = SignAccessibilityService.safeRootInActiveWindow()
+                    if (isOnSignDetailPage(curRoot)) {
+                        warmedDetailEarly = true
+                        SignAccessibilityService.log("⚡ 已提前直达签到详情页驻留等待归零！")
+                    } else if (isOnSignListPage(curRoot)) {
+                        SignAccessibilityService.log("👉 检测到今日签到任务卡片，提前点入详情页预热路由与定位...")
+                        if (tapFirstSignTaskCard(curRoot, width, height)) {
+                            warmedDetailEarly = waitForSignDetailPage(timeoutMs = 2500L)
+                        }
+                    }
+                }
+            }
+            timeSyncJob.await()
 
             // ==========================================
-            // 阶段 3: 演练直达 vs 准点秒杀发车 (06:30 准点 URL 雷达高频嗅探)
+            // 阶段 3: 演练直达 vs 06:30:00.020 服务器校准准点发车
             // ==========================================
-            var signUrl: String? = null
             var enteredDetail = false
             val zeroHourActionStart: Long
 
             if (isSimulation) {
                 zeroHourActionStart = System.currentTimeMillis()
-                SignAccessibilityService.log("⚡ [演练模式] 启动雷达嗅探最新有效签到 URL 直达...")
-                signUrl = PushSniffer.extractLatestSignUrl(context, minTimestampMs = 0L, isSimulation = true)
+                SignAccessibilityService.log("⚡ [演练模式] 优先检索活跃任务或历史最新有效签到 URL...")
+                val cachedOrPushUrl = PushSniffer.extractLatestSignUrl(context, minTimestampMs = 0L, isSimulation = true)
+                if (!cachedOrPushUrl.isNullOrBlank()) {
+                    RootUtil.launchBrowsePage(cachedOrPushUrl)
+                    enteredDetail = waitForSignDetailPage(timeoutMs = 5000L)
+                }
+                if (!enteredDetail) {
+                    RootUtil.launchBrowsePage(PushSniffer.DEFAULT_BASE_SIGN_URL)
+                    if (waitForSignListOrDetailReady(timeoutMs = 4500L)) {
+                        val rootNow = SignAccessibilityService.safeRootInActiveWindow()
+                        if (isOnSignDetailPage(rootNow)) {
+                            enteredDetail = true
+                        } else if (isOnSignListPage(rootNow) && !hasVisibleText(rootNow, "未开始")) {
+                            tapFirstSignTaskCard(rootNow, width, height)
+                            enteredDetail = waitForSignDetailPage(timeoutMs = 3000L)
+                        }
+                    }
+                }
             } else {
-                // 正式冲榜模式：静候准点时间归零 (默认 06:30:00)
                 val targetCalendar = Calendar.getInstance().apply {
                     set(Calendar.HOUR_OF_DAY, PrefsUtil.getSignStartHour(context))
                     set(Calendar.MINUTE, PrefsUtil.getSignStartMinute(context))
                     set(Calendar.SECOND, 0)
-                    set(Calendar.MILLISECOND, 0)
+                    set(Calendar.MILLISECOND, 20)
                 }
+                val targetServerMs = targetCalendar.timeInMillis
 
-                val waitMs = targetCalendar.timeInMillis - System.currentTimeMillis()
-                if (waitMs > 1000L) {
-                    val waitSecStr = String.format("%.1f", waitMs / 1000.0)
-                    SignAccessibilityService.log("⏳ 前台暖机就绪！距离 ${String.format("%02d:%02d:00", PrefsUtil.getSignStartHour(context), PrefsUtil.getSignStartMinute(context))} 准点发车还有 ${waitSecStr} 秒...")
-                    delay(waitMs - 200L) // 提前 200ms 唤醒雷达准备击发
+                val waitMs = targetServerMs - ServerTimeSync.currentServerTimeMs()
+                if (waitMs > 200L) {
+                    val waitSecStr = String.format("%.2f", waitMs / 1000.0)
+                    SignAccessibilityService.log(
+                        "⏳ 暖机就绪 (${if (warmedDetailEarly) "已驻留详情页" else "已驻留微应用"})！距离服务端 ${
+                            String.format("%02d:%02d:00", PrefsUtil.getSignStartHour(context), PrefsUtil.getSignStartMinute(context))
+                        } 发车还有 ${waitSecStr}s..."
+                    )
+                    delay(waitMs - 150L)
+                }
+                while (isActive && ServerTimeSync.currentServerTimeMs() < targetServerMs) {
+                    delay(15)
                 }
 
                 zeroHourActionStart = System.currentTimeMillis()
-                val minTimestampMs = targetCalendar.timeInMillis - 60_000L // 仅嗅探当日有效推送
-                SignAccessibilityService.log("🚀 [准点秒杀发车] 启动高频推送雷达，毫秒级捕捉今日校园签到 URL...")
+                val minTimestampMs = targetCalendar.timeInMillis - 60_000L
+                SignAccessibilityService.log("🚀 [阶段 3/5 准点发车] 双通道同步抢入真实签到详情页！")
 
-                // 核心通道 1: 毫秒级嗅探 pushsdk.db 与 cache.db (预计服务端在 06:30:06 下发)
-                signUrl = PushSniffer.pollSignUrl(
-                    context = context,
-                    timeoutMs = 12000L,
-                    intervalMs = 50L,
-                    minTimestampMs = minTimestampMs,
-                    isSimulation = false
-                )
-            }
+                // 通道 B 并行启动：40ms 合并查库 PushSniffer
+                val pushUrlDeferred = async {
+                    PushSniffer.pollSignUrl(
+                        context = context,
+                        timeoutMs = 7500L,
+                        intervalMs = 40L,
+                        minTimestampMs = minTimestampMs,
+                        isSimulation = false
+                    )
+                }
 
-            // ==========================================
-            // 阶段 4: 直达 URL 击发 或 备用通道兜底
-            // ==========================================
-            if (!signUrl.isNullOrBlank()) {
-                SignAccessibilityService.log("⚡ [URL 直达启动] 原生容器秒开详情页: $signUrl")
-                RootUtil.launchBrowsePage(signUrl)
-                enteredDetail = waitForSignDetailPage(timeoutMs = 4000L)
-            }
-
-            // 备用通道 1: 若推送嗅探超时或直达未入详情页，切入【辅导员通知】下拉刷新备用通道
-            if (!enteredDetail) {
-                SignAccessibilityService.log("⚠️ [雷达未命中/直达遇阻] 启用【辅导员通知】下拉刷新备用通道...")
-                val stationSuccess = stationAtCounselorNoticePage(width, height)
-                if (stationSuccess) {
-                    SignAccessibilityService.log("🔄 下拉刷新通知列表以强制向服务端拉取最新签到条目...")
-                    RootUtil.execCommand("input swipe ${(width * 0.5f).toInt()} ${(height * 0.35f).toInt()} ${(width * 0.5f).toInt()} ${(height * 0.75f).toInt()} 300")
-                    delay(800)
-
-                    // 下拉刷新后，今日校园会将新通知写入 cache.db，再次查库
-                    val retryUrl = PushSniffer.extractLatestSignUrl(context, minTimestampMs = if (isSimulation) 0L else System.currentTimeMillis() - 120_000L, isSimulation = isSimulation)
-                    if (!retryUrl.isNullOrBlank()) {
-                        SignAccessibilityService.log("⚡ 刷新后成功嗅探到 URL: $retryUrl，直达击发！")
-                        RootUtil.launchBrowsePage(retryUrl)
-                        enteredDetail = waitForSignDetailPage(timeoutMs = 3500L)
+                // 通道 A：利用已经热态驻留的 WebView 直接切入/刷新当日状态
+                val rootAtZero = SignAccessibilityService.safeRootInActiveWindow()
+                if (warmedDetailEarly && isOnSignDetailPage(rootAtZero)) {
+                    // 先等待 550ms 看页面倒计时归零是否自动解锁“非签到时间”
+                    val autoUnlockDeadline = System.currentTimeMillis() + 550L
+                    var stillLocked = hasVisibleText(rootAtZero, "非签到时间")
+                    while (isActive && stillLocked && System.currentTimeMillis() < autoUnlockDeadline) {
+                        SignAccessibilityService.awaitUiChange(60L)
+                        val r = SignAccessibilityService.safeRootInActiveWindow()
+                        stillLocked = hasVisibleText(r, "非签到时间")
+                        if (!stillLocked && isOnSignDetailPage(r)) {
+                            enteredDetail = true
+                            break
+                        }
                     }
 
                     if (!enteredDetail) {
-                        SignAccessibilityService.log("👉 模拟点击通知列表最新签到卡片...")
-                        enteredDetail = clickLatestSignItemAndEnterDetail(width, height, isSimulation)
+                        // 返回卡片列表重进（SPA 秒级切换）或下拉刷新列表
+                        val rCheck = SignAccessibilityService.safeRootInActiveWindow()
+                        if (hasVisibleText(rCheck, "非签到时间")) {
+                            SignAccessibilityService.log("🔄 [通道 A] 刷新详情态：退回任务列表并重新点入...")
+                            fastTap((width * 0.07f).toInt(), (height * 0.089f).toInt())
+                            delay(250)
+                            val listRoot = SignAccessibilityService.safeRootInActiveWindow()
+                            if (isOnSignListPage(listRoot)) {
+                                RootUtil.execCommand("input swipe ${(width * 0.50f).toInt()} ${(height * 0.35f).toInt()} ${(width * 0.50f).toInt()} ${(height * 0.72f).toInt()} 180")
+                                delay(350)
+                                tapFirstSignTaskCard(SignAccessibilityService.safeRootInActiveWindow(), width, height)
+                            } else {
+                                RootUtil.launchBrowsePage("${PushSniffer.DEFAULT_BASE_SIGN_URL}?_t=${System.currentTimeMillis()}")
+                            }
+                        }
+                    }
+                } else {
+                    SignAccessibilityService.log("⚡ [通道 A] 热态刷新签到微应用列表...")
+                    RootUtil.launchBrowsePage("${PushSniffer.DEFAULT_BASE_SIGN_URL}?_t=${System.currentTimeMillis()}")
+                }
+
+                // 竞速等待通道 A 与通道 B 任一率先打通非“非签到时间”详情页
+                val raceDeadline = System.currentTimeMillis() + 7500L
+                var launchedPushUrl = false
+                while (isActive && System.currentTimeMillis() < raceDeadline) {
+                    val cur = SignAccessibilityService.safeRootInActiveWindow()
+                    if (isOnSignDetailPage(cur) && !hasVisibleText(cur, "非签到时间")) {
+                        enteredDetail = true
+                        SignAccessibilityService.log("⚡ 成功激活真实可签详情页！耗时: ${System.currentTimeMillis() - zeroHourActionStart}ms")
+                        break
+                    }
+                    if (!launchedPushUrl && pushUrlDeferred.isCompleted) {
+                        val capturedUrl = pushUrlDeferred.getCompleted()
+                        if (!capturedUrl.isNullOrBlank()) {
+                            launchedPushUrl = true
+                            SignAccessibilityService.log("⚡ [通道 B 推送直达] 捕获当日专属 URL，秒切详情页！")
+                            RootUtil.launchBrowsePage(capturedUrl)
+                        }
+                    }
+                    if (isOnSignListPage(cur) && !hasVisibleText(cur, "加载中")) {
+                        if (tapFirstSignTaskCard(cur, width, height)) {
+                            delay(250)
+                            continue
+                        }
+                    }
+                    SignAccessibilityService.awaitUiChange(70L)
+                }
+                pushUrlDeferred.cancel()
+            }
+
+            // 通道 C: 备用【辅导员通知】下拉刷新兜底
+            if (!enteredDetail) {
+                SignAccessibilityService.log("⚠️ [双通道未即刻入页] 启用【辅导员通知】下拉刷新通道...")
+                val stationSuccess = stationAtCounselorNoticePage(width, height)
+                if (stationSuccess) {
+                    RootUtil.execCommand("input swipe ${(width * 0.5f).toInt()} ${(height * 0.35f).toInt()} ${(width * 0.5f).toInt()} ${(height * 0.75f).toInt()} 250")
+                    delay(700)
+
+                    val retryUrl = PushSniffer.extractLatestSignUrl(
+                        context,
+                        minTimestampMs = if (isSimulation) 0L else System.currentTimeMillis() - 120_000L,
+                        isSimulation = isSimulation
+                    )
+                    if (!retryUrl.isNullOrBlank()) {
+                        RootUtil.launchBrowsePage(retryUrl)
+                        enteredDetail = waitForSignDetailPage(timeoutMs = 3500L)
+                    }
+                    if (!enteredDetail) {
+                        enteredDetail = clickLatestSignItemAndEnterDetail(width, height)
                     }
                 }
             }
 
             if (!enteredDetail) {
-                SignAccessibilityService.log("⚠️ 未能顺利进入真实签到详情页，启动普通模式保底降级...")
-                needFallback = true
-                fallbackToRegularSign(context)
+                SignAccessibilityService.log("⚠️ 极速引擎未能进入可签详情页，交由上层服务执行普通模式降级兜底...")
                 return@withContext false
             }
 
             // ==========================================
-            // 阶段 5: 真实签到详情页击发流水线 (图 a -> 图 b -> 图 c -> 图 d -> 图 e)
+            // 阶段 4: 真实详情页状态机驱动极速击发 (带防误触熔断)
             // ==========================================
-            SignAccessibilityService.log("🎯 [阶段 4/4] 已身处真实签到详情页，开始执行完整打卡流水线...")
+            SignAccessibilityService.log("🎯 [阶段 4/5] 已进入可签详情页，启动状态机驱动击发...")
 
-            // 5.1 检查是否已经处于【已签到】状态
-            val service = SignAccessibilityService.instance
-            val initialRoot = service?.rootInActiveWindow
-            val alreadySigned = initialRoot?.findAccessibilityNodeInfosByText("已签到")?.any { it.isVisibleToUser } == true ||
-                    initialRoot?.findAccessibilityNodeInfosByText("签到信息")?.any { it.isVisibleToUser } == true
+            // 若页面短暂出现“加载中...”或 WebView DOM 尚未水合，最多等 2.5s 让按钮真实状态落定
+            val initialSettleEnd = System.currentTimeMillis() + 2500L
+            while (isActive && System.currentTimeMillis() < initialSettleEnd) {
+                val r = getHydratedRoot()
+                val hasContent = hasAnyVisibleText(
+                    r,
+                    listOf("已签到", "签到信息", "拍照签到", "去签到", "立即签到", "定位中", "非签到时间")
+                )
+                if (hasContent && !hasVisibleText(r, "加载中")) break
+                SignAccessibilityService.awaitUiChange(80L)
+            }
 
+            val initialRoot = getHydratedRoot()
+            val alreadySigned = hasVisibleText(initialRoot, "已签到") || hasVisibleText(initialRoot, "签到信息")
             if (alreadySigned) {
-                SignAccessibilityService.log("🎉 详情页核验成功：当前已处于【已签到】状态，无需重复打卡！")
+                SignAccessibilityService.log("🎉 详情页核验：当前已处于【已签到】状态，无需重复打卡！")
                 finishSprintSuccess(context, sprintStartTime, zeroHourActionStart, isSimulation = isSimulation)
-                delay(1000)
+                delay(800)
                 if (!isSimulation) RootUtil.lockScreen()
                 return@withContext true
             }
 
-            // 5.2 自适应检测并关闭【切换签到范围】底部弹出框 (图三)：优先点击【取消】
+            // 5.2 关闭【切换签到范围】弹出框
             dismissRangePickerIfPresent(width, height)
 
-            // 5.3 击发【拍照签到】按钮 (主卡片正中心巨大蓝色圆形按钮: 50%, 48.5%)
-            // 严禁点击屏幕底部 (94.7%)，底部为【签到/有问题/排行榜】Tab，误触会导致跳入反馈页或排行榜！
+            // 5.3 击发【拍照签到】大蓝圈 (50%, 48.5%) —— 定位中绝对不盲点
             val centerPhotoX = (width * 0.50f).toInt()
             val centerPhotoY = (height * 0.485f).toInt()
             var photoSignClicked = false
             val waitSignButtonStart = System.currentTimeMillis()
+            var lastPulseTapAt = 0L
 
-            while (isActive && (System.currentTimeMillis() - waitSignButtonStart < 4500L)) {
+            while (isActive && (System.currentTimeMillis() - waitSignButtonStart < 6000L)) {
                 dismissRangePickerIfPresent(width, height)
+                val curRoot = SignAccessibilityService.safeRootInActiveWindow()
 
-                // 检查是否已经弹出【拍照主题】或相机已经调起
-                val curRoot = service?.rootInActiveWindow
-                val hasGoCamera = curRoot?.findAccessibilityNodeInfosByText("去拍照")?.isNotEmpty() == true
-                val isCameraPkg = curRoot?.packageName?.contains("camera") == true
-                if (hasGoCamera || isCameraPkg) {
+                if (isThemeDialogPresent(curRoot) || isInCameraScreen(curRoot)) {
                     photoSignClicked = true
-                    SignAccessibilityService.log("⚡ 探测到拍照弹窗或相机已就绪，立即切入拍照流程！")
+                    SignAccessibilityService.log("⚡ 探测到拍照弹窗或相机已调起，切入拍照确认！")
                     break
                 }
 
-                val signButtons = curRoot?.let { r ->
-                    r.findAccessibilityNodeInfosByText("拍照签到")
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("去签到") }
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("立即签到") }
-                }?.filter { it.isVisibleToUser }
+                // 明确检测到“定位中”时只等位置回传，避免无效点击干扰
+                if (hasVisibleText(curRoot, "定位中")) {
+                    SignAccessibilityService.awaitUiChange(100L)
+                    continue
+                }
 
-                val validButton = signButtons?.firstOrNull()
+                val validButton = findFirstNodeByKeywords(curRoot, listOf("拍照签到", "去签到", "立即签到"))
                 if (validButton != null) {
                     val r = Rect()
                     validButton.getBoundsInScreen(r)
-                    validButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    val clickedByAction = validButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     val tapX = if (r.centerX() > 0) r.centerX() else centerPhotoX
-                    val tapY = if (r.centerY() > 0 && r.centerY() < height * 0.85f) r.centerY() else centerPhotoY
-                    RootUtil.execCommand("input tap $tapX $tapY")
+                    val tapY = if (r.centerY() > 0 && r.centerY() < height * 0.82f) r.centerY() else centerPhotoY
+                    if (!clickedByAction) {
+                        fastTap(tapX, tapY)
+                    } else {
+                        delay(150)
+                        val afterRoot = SignAccessibilityService.safeRootInActiveWindow()
+                        if (!isThemeDialogPresent(afterRoot) && !isInCameraScreen(afterRoot)) {
+                            fastTap(tapX, tapY)
+                        }
+                    }
                     photoSignClicked = true
-                    SignAccessibilityService.log("👉 [拍照签到已触发] 命中节点坐标: ($tapX, $tapY)")
+                    SignAccessibilityService.log("👉 [拍照签到已触发] ($tapX, $tapY)")
                     break
-                } else {
-                    // 保底高频脉冲轻触卡片正中央蓝色大圆圈 (50%, 48.5%)
-                    // GPS 定位完成后该圆圈瞬间激活，脉冲轻触可实现 0 延迟秒发车！
-                    RootUtil.execCommand("input tap $centerPhotoX $centerPhotoY")
                 }
-                delay(200)
+
+                // 仅当既没出现“定位中”又未露出文本节点且已等过 1200ms 时，才以 400ms 间隔轻触中央蓝圈
+                val now = System.currentTimeMillis()
+                if (isOnSignDetailPage(curRoot) &&
+                    !hasVisibleText(curRoot, "非签到时间") &&
+                    (now - waitSignButtonStart > 1200L) &&
+                    (now - lastPulseTapAt >= 400L)
+                ) {
+                    fastTap(centerPhotoX, centerPhotoY)
+                    lastPulseTapAt = now
+                }
+                SignAccessibilityService.awaitUiChange(100L)
             }
 
             if (!photoSignClicked) {
-                RootUtil.execCommand("input tap $centerPhotoX $centerPhotoY")
-                val costSign = System.currentTimeMillis() - zeroHourActionStart
-                SignAccessibilityService.log("👉 [拍照签到保底触控] 模拟点击卡片中央大圆圈 ($centerPhotoX, $centerPhotoY)，耗时: ${costSign}ms")
+                fastTap(centerPhotoX, centerPhotoY)
+                SignAccessibilityService.log("👉 [拍照签到保底触控] ($centerPhotoX, $centerPhotoY)")
             }
 
-            // 5.4 击发【拍照主题】弹窗 -> 点击【去拍照】(图二右侧，70.5%, 60.3%)
+            // 5.4 击发【拍照主题】弹窗 -> 【去拍照】(严格带相机态熔断，绝不在相机取景器中继续盲点!)
             val goCameraX = (width * 0.705f).toInt()
             val goCameraY = (height * 0.603f).toInt()
             var goCameraClicked = false
             val waitDialogStart = System.currentTimeMillis()
+            var dialogFallbackTaps = 0
+            var lastDialogTapAt = 0L
 
-            while (isActive && (System.currentTimeMillis() - waitDialogStart < 4000L)) {
-                val dialogRoot = service?.rootInActiveWindow
-                val isCameraPkg = dialogRoot?.packageName?.contains("camera") == true
-                if (isCameraPkg) {
+            while (isActive && (System.currentTimeMillis() - waitDialogStart < 3500L)) {
+                val dialogRoot = SignAccessibilityService.safeRootInActiveWindow()
+                if (isInCameraScreen(dialogRoot)) {
                     goCameraClicked = true
-                    SignAccessibilityService.log("⚡ 探测到相机已成功拉起！")
+                    SignAccessibilityService.log("⚡ 探测到相机界面已拉起！")
                     break
                 }
 
-                val goCameraNodes = dialogRoot?.findAccessibilityNodeInfosByText("去拍照")
-                    ?.filter { it.isVisibleToUser }
-                val goBtn = goCameraNodes?.firstOrNull()
+                val goBtn = findFirstNodeByKeywords(dialogRoot, listOf("去拍照"))
                 if (goBtn != null) {
                     val r = Rect()
                     goBtn.getBoundsInScreen(r)
-                    goBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     val tapX = if (r.centerX() > 0) r.centerX() else goCameraX
                     val tapY = if (r.centerY() > 0) r.centerY() else goCameraY
-                    RootUtil.execCommand("input tap $tapX $tapY")
+                    val ok = goBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (!ok) {
+                        fastTap(tapX, tapY)
+                    } else {
+                        delay(180)
+                        val after = SignAccessibilityService.safeRootInActiveWindow()
+                        if (!isInCameraScreen(after) && isThemeDialogPresent(after)) {
+                            fastTap(tapX, tapY)
+                        }
+                    }
                     goCameraClicked = true
-                    SignAccessibilityService.log("👉 [去拍照已点击] 命中节点坐标: ($tapX, $tapY)")
-                    break
-                } else if (System.currentTimeMillis() - waitDialogStart > 400L) {
-                    RootUtil.execCommand("input tap $goCameraX $goCameraY")
-                }
-                delay(80)
-            }
-
-            if (!goCameraClicked) {
-                RootUtil.execCommand("input tap $goCameraX $goCameraY")
-                val costDialog = System.currentTimeMillis() - zeroHourActionStart
-                SignAccessibilityService.log("👉 [去拍照保底触控] 模拟点击弹窗右侧按钮 ($goCameraX, $goCameraY)，耗时: ${costDialog}ms")
-            }
-
-            // 5.5 捕捉相机取景器 -> 瞬间击发快门
-            var shutterClicked = false
-            val waitCameraStart = System.currentTimeMillis()
-
-            while (isActive && (System.currentTimeMillis() - waitCameraStart < 4500L)) {
-                val cameraRoot = service?.rootInActiveWindow
-                val isCameraPkg = cameraRoot?.packageName?.contains("camera") == true
-                val shutterNodes = cameraRoot?.let { r ->
-                    r.findAccessibilityNodeInfosByText("快门")
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("拍摄") }
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("拍照") }
-                }?.filter { it.isVisibleToUser }
-
-                if (isCameraPkg || !shutterNodes.isNullOrEmpty()) {
-                    delay(300) // 曝光与对焦预留
-                    shutterNodes?.firstOrNull()?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    val shutterX = (width * 0.4956f).toInt()
-                    val shutterY = (height * 0.8566f).toInt()
-                    RootUtil.execCommand("input tap $shutterX $shutterY")
-                    RootUtil.execCommand("input keyevent 25") // KEYCODE_VOLUME_DOWN
-                    val cost = System.currentTimeMillis() - zeroHourActionStart
-                    SignAccessibilityService.log("📸 [快门瞬间击发！] 耗时: ${cost}ms")
-                    shutterClicked = true
+                    SignAccessibilityService.log("👉 [去拍照已击发] ($tapX, $tapY)")
                     break
                 }
-                delay(60)
+
+                val now = System.currentTimeMillis()
+                if ((isThemeDialogPresent(dialogRoot) || (isOnSignDetailPage(dialogRoot) && now - waitDialogStart > 350L)) &&
+                    dialogFallbackTaps < 2 &&
+                    (now - lastDialogTapAt >= 500L)
+                ) {
+                    fastTap(goCameraX, goCameraY)
+                    dialogFallbackTaps++
+                    lastDialogTapAt = now
+                }
+                SignAccessibilityService.awaitUiChange(80L)
             }
 
-            if (!shutterClicked) {
-                val shutterX = (width * 0.4956f).toInt()
-                val shutterY = (height * 0.8566f).toInt()
-                RootUtil.execCommand("input tap $shutterX $shutterY")
-                RootUtil.execCommand("input keyevent 25")
+            // 5.5 捕捉相机取景器 -> 状态就绪立即单次击发快门 (严禁发 keyevent 25 避免弹出音量条)
+            var cameraReady = false
+            val waitCamStart = System.currentTimeMillis()
+            while (isActive && System.currentTimeMillis() - waitCamStart < 3000L) {
+                if (isInCameraScreen(SignAccessibilityService.safeRootInActiveWindow())) {
+                    cameraReady = true
+                    break
+                }
+                SignAccessibilityService.awaitUiChange(60L)
+            }
+            if (cameraReady) {
+                delay(120)
             }
 
-            // 5.6 捕捉快门确认对勾 [✓] / [确定]
+            val camRoot = SignAccessibilityService.safeRootInActiveWindow()
+            val shutterNode = findFirstNodeByKeywords(
+                camRoot,
+                listOf("快门", "拍摄", "拍照", "shutter", "capture", "take photo", "v9_shutter_button")
+            )
+            val shutterX = (width * 0.4956f).toInt()
+            val shutterY = (height * 0.8566f).toInt()
+            if (shutterNode != null && shutterNode.isClickable) {
+                shutterNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } else if (shutterNode != null) {
+                val r = Rect()
+                shutterNode.getBoundsInScreen(r)
+                fastTap(if (r.centerX() > 0) r.centerX() else shutterX, if (r.centerY() > 0) r.centerY() else shutterY)
+            } else {
+                fastTap(shutterX, shutterY)
+            }
+            SignAccessibilityService.log("📸 [快门击发] 距发车耗时: ${System.currentTimeMillis() - zeroHourActionStart}ms")
+
+            // 5.6 捕捉照片确认 [✓] (严守顶部详情页熔断护栏，彻底杜绝回到详情页后误点“为何不能签到？”!)
+            delay(320)
             val waitConfirmStart = System.currentTimeMillis()
             var confirmClicked = false
+            var confirmTapCount = 0
+            var lastConfirmTapAt = 0L
 
-            while (isActive && (System.currentTimeMillis() - waitConfirmStart < 4000L)) {
-                val confirmRoot = service?.rootInActiveWindow
-                val confirmNodes = confirmRoot?.let { r ->
-                    r.findAccessibilityNodeInfosByText("确定")
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("完成") }
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("✓") }
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("√") }
-                        .ifEmpty { r.findAccessibilityNodeInfosByText("使用") }
-                }?.filter { it.isVisibleToUser }
+            while (isActive && (System.currentTimeMillis() - waitConfirmStart < 3500L)) {
+                val confirmRoot = SignAccessibilityService.safeRootInActiveWindow()
 
-                val cBtn = confirmNodes?.firstOrNull()
+                // 误触护栏 1：若意外跳入“有问题”页，立刻按返回键自救
+                if (isOnProblemPage(confirmRoot)) {
+                    SignAccessibilityService.log("↩️ [状态护栏] 检测到偏离至问题页，立即返回签到详情页...")
+                    RootUtil.execCommand("input keyevent 4")
+                    delay(300)
+                    continue
+                }
+
+                // 核心护栏 2：一旦检测到已回到签到详情页 (含加载中/已签到/提交中)，立刻跳出循环！
+                if (isOnSignDetailPage(confirmRoot)) {
+                    confirmClicked = true
+                    SignAccessibilityService.log("⚡ 检测到已离开相机回到详情页，立即停止确认点击并进入核验！")
+                    break
+                }
+
+                val cBtn = findFirstNodeByKeywords(
+                    confirmRoot,
+                    listOf("确定", "完成", "使用", "✓", "√", "confirm", "done", "apply", "check", "commit")
+                )
                 if (cBtn != null) {
                     val r = Rect()
                     cBtn.getBoundsInScreen(r)
-                    cBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     val tapX = if (r.centerX() > 0) r.centerX() else (width * 0.6906f).toInt()
                     val tapY = if (r.centerY() > 0) r.centerY() else (height * 0.9116f).toInt()
-                    RootUtil.execCommand("input tap $tapX $tapY")
-                    confirmClicked = true
-                    SignAccessibilityService.log("👉 [照片已确认勾选] 命中节点坐标: ($tapX, $tapY)")
-                    break
-                } else if (System.currentTimeMillis() - waitConfirmStart > 600L) {
+                    if (!cBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        fastTap(tapX, tapY)
+                    }
+                    confirmTapCount++
+                    lastConfirmTapAt = System.currentTimeMillis()
+                    SignAccessibilityService.log("👉 [照片确认勾选] 命中节点 ($tapX, $tapY)")
+                    SignAccessibilityService.awaitUiChange(550L)
+                    continue
+                }
+
+                val now = System.currentTimeMillis()
+                if (isInCameraScreen(confirmRoot) && confirmTapCount < 3 && (now - lastConfirmTapAt >= 550L)) {
                     val confirmX = (width * 0.6906f).toInt()
                     val confirmY = (height * 0.9116f).toInt()
-                    RootUtil.execCommand("input tap $confirmX $confirmY")
+                    fastTap(confirmX, confirmY)
+                    confirmTapCount++
+                    lastConfirmTapAt = now
+                    SignAccessibilityService.log("👉 [照片确认坐标触控 #$confirmTapCount] ($confirmX, $confirmY)")
+                    SignAccessibilityService.awaitUiChange(550L)
+                } else {
+                    SignAccessibilityService.awaitUiChange(100L)
                 }
-                delay(80)
             }
 
-            if (!confirmClicked) {
-                val confirmX = (width * 0.6906f).toInt()
-                val confirmY = (height * 0.9116f).toInt()
-                RootUtil.execCommand("input tap $confirmX $confirmY")
-                val costConfirm = System.currentTimeMillis() - zeroHourActionStart
-                SignAccessibilityService.log("👉 [照片确认保底触控] 模拟点击对勾 ($confirmX, $confirmY)，耗时: ${costConfirm}ms")
-            }
-
-            // 5.7 捕捉签到成功凭据 ("签到成功 动态防伪条")
+            // 5.7 捕捉签到成功凭据 ("动态防伪条 / 签到成功") —— 给蜂窝网络上传留足 10s
             val waitSuccessStart = System.currentTimeMillis()
             var successDetected = false
 
-            while (isActive && (System.currentTimeMillis() - waitSuccessStart < 5000L)) {
-                val resultRoot = service?.rootInActiveWindow
-                val hasSuccessPopup = resultRoot?.findAccessibilityNodeInfosByText("签到成功")?.isNotEmpty() == true ||
-                        resultRoot?.findAccessibilityNodeInfosByText("动态防伪条")?.isNotEmpty() == true ||
-                        resultRoot?.findAccessibilityNodeInfosByText("已签到")?.isNotEmpty() == true ||
-                        resultRoot?.findAccessibilityNodeInfosByText("返回APP首页")?.isNotEmpty() == true
+            while (isActive && (System.currentTimeMillis() - waitSuccessStart < 10000L)) {
+                val resultRoot = getHydratedRoot()
+                if (isOnProblemPage(resultRoot)) {
+                    RootUtil.execCommand("input keyevent 4")
+                    delay(300)
+                    continue
+                }
+                val hasSuccessPopup = resultRoot?.packageName == "com.wisedu.cpdaily" &&
+                    hasAnyVisibleText(resultRoot, listOf("签到成功", "动态防伪条", "已签到", "返回APP首页", "签到信息"))
 
                 if (hasSuccessPopup) {
                     successDetected = true
                     break
                 }
-                delay(120)
+                SignAccessibilityService.awaitUiChange(150L)
             }
 
             if (successDetected) {
-                SignAccessibilityService.log("🎉 [检测到签到成功凭据！]")
-                val backHomeNodes = service?.rootInActiveWindow?.findAccessibilityNodeInfosByText("返回APP首页")
-                backHomeNodes?.firstOrNull { it.isVisibleToUser }?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                RootUtil.execCommand("input tap ${(width * 0.50f).toInt()} ${(height * 0.77f).toInt()}")
+                SignAccessibilityService.log("🎉 [阶段 5/5 捕获成功凭据！]")
+                val finalRoot = SignAccessibilityService.safeRootInActiveWindow()
+                findFirstNodeByKeywords(finalRoot, listOf("返回APP首页"))?.let { btn ->
+                    val r = Rect()
+                    btn.getBoundsInScreen(r)
+                    if (!btn.performAction(AccessibilityNodeInfo.ACTION_CLICK) && r.centerX() > 0) {
+                        fastTap(r.centerX(), r.centerY())
+                    }
+                }
 
                 finishSprintSuccess(context, sprintStartTime, zeroHourActionStart, isSimulation = isSimulation)
-                delay(1200)
+                delay(1000)
                 if (!isSimulation) {
-                    RootUtil.lockScreen() // 正式打卡后自动熄屏
+                    RootUtil.lockScreen()
                 } else {
-                    RootUtil.launchAutoSign(context) // 演练后返回本应用
+                    RootUtil.launchAutoSign(context)
                 }
                 return@withContext true
             } else {
-                SignAccessibilityService.log("⚠️ [核验失败] 未能检测到签到成功凭据！")
-                if (!isSimulation) {
-                    SignAccessibilityService.log("🔄 极速流程未成功捕获凭证，启动普通模式降级兜底...")
-                    needFallback = true
-                    fallbackToRegularSign(context)
-                } else {
+                SignAccessibilityService.log("⚠️ [核验失败] 10 秒内未能捕获签到成功凭据，交由外层降级处理！")
+                if (isSimulation) {
                     RootUtil.launchAutoSign(context)
                 }
                 return@withContext false
             }
-
+        } catch (e: CancellationException) {
+            SignAccessibilityService.log("ℹ️ 极速冲榜任务已取消")
+            return@withContext false
         } catch (e: Exception) {
             Log.e(TAG, "极速冲榜引擎异常: ${e.message}", e)
-            SignAccessibilityService.log("❌ 冲榜引擎异常: ${e.message}，启动普通模式降级兜底...")
-            needFallback = true
-            fallbackToRegularSign(context)
+            SignAccessibilityService.log("❌ 冲榜引擎异常: ${e.message}")
             return@withContext false
         } finally {
-            if (PrefsUtil.isRecordScreenEnabled(context)) {
+            if (manageRecording && PrefsUtil.isRecordScreenEnabled(context)) {
                 ScreenRecorder.stopRecording(context)
             }
             GpsPrewarmer.stopPrewarm()
-            if (!needFallback) {
-                SignAccessibilityService.isTaskRunning = false
-            }
+            SignAccessibilityService.isTaskRunning = false
         }
     }
 
-    /**
-     * 切入今日校园【讯息】前台活跃位并维持通道活跃
-     */
-    private suspend fun stationAtMessageTab(width: Int, height: Int) {
-        val startTime = System.currentTimeMillis()
-        while (System.currentTimeMillis() - startTime < 4000L) {
-            val root = SignAccessibilityService.instance?.rootInActiveWindow
+    private suspend fun waitForSignListOrDetailReady(timeoutMs: Long): Boolean {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            val root = SignAccessibilityService.safeRootInActiveWindow()
             if (root != null && root.packageName == "com.wisedu.cpdaily") {
-                val inMessageList = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rv_con_list").isNotEmpty()
-                if (inMessageList) {
-                    SignAccessibilityService.log("📍 今日校园前台就绪，推送监听通道已全速激活")
-                    return
-                }
-                val msgTabs = root.findAccessibilityNodeInfosByText("讯息")
-                    .ifEmpty { root.findAccessibilityNodeInfosByText("消息") }
-                val msgTab = msgTabs.firstOrNull { it.isVisibleToUser }
-                if (msgTab != null) {
-                    val rect = android.graphics.Rect()
-                    msgTab.getBoundsInScreen(rect)
-                    msgTab.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    RootUtil.execCommand("input tap ${rect.centerX()} ${rect.centerY()}")
-                    delay(500)
-                    return
+                if (isOnSignDetailPage(root)) return true
+                if (isOnSignListPage(root) &&
+                    !hasVisibleText(root, "加载中") &&
+                    hasAnyVisibleText(root, listOf("每日签到", "未开始", "未签到", "已签到", "没有更多了", "打卡"))
+                ) {
+                    return true
                 }
             }
-            delay(100)
+            SignAccessibilityService.awaitUiChange(80L)
         }
+        return false
+    }
+
+    private suspend fun tapFirstSignTaskCard(root: AccessibilityNodeInfo?, width: Int, height: Int): Boolean {
+        if (root == null) return false
+        val cardNode = findFirstNodeByKeywords(root, listOf("每日签到", "签到打卡", "未签到", "未开始"))
+        if (cardNode != null) {
+            val r = Rect()
+            cardNode.getBoundsInScreen(r)
+            if (r.centerY() in (height * 0.14f).toInt()..(height * 0.70f).toInt()) {
+                if (!cardNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    fastTap(r.centerX().coerceIn(100, width - 100), r.centerY())
+                }
+                return true
+            }
+        }
+        // 实机标定 stu/mobile/index.html 首张卡片中心区 (50%, 23%)
+        fastTap((width * 0.50f).toInt(), (height * 0.23f).toInt())
+        return true
     }
 
     /**
-     * 自适应检测并关闭【切换签到范围】底部选择框 (图三)
-     * 避免遮挡底部的【拍照签到】按钮
+     * 自适应检测并关闭【切换签到范围】底部选择框
      */
     suspend fun dismissRangePickerIfPresent(width: Int, height: Int): Boolean {
-        val service = SignAccessibilityService.instance ?: return false
-        val root = service.rootInActiveWindow ?: return false
+        val root = SignAccessibilityService.safeRootInActiveWindow() ?: return false
 
-        // 排除【拍照主题】弹窗（图二包含“去拍照”或“拍照主题”）
-        val isThemeDialog = root.findAccessibilityNodeInfosByText("去拍照").isNotEmpty() ||
-                root.findAccessibilityNodeInfosByText("拍照主题").isNotEmpty()
-        if (isThemeDialog) return false
+        if (isThemeDialogPresent(root)) return false
 
-        // 检查是否存在【切换签到范围】选择器（图三）：
-        // 包含“取消”且伴随“确认”/“东方公寓”/“兰州交通大学”/“切换签到范围”，或“拍照签到”未出现但存在“取消”
         val cancelNodes = root.findAccessibilityNodeInfosByText("取消")
-        val hasRangeKeywords = root.findAccessibilityNodeInfosByText("确认").isNotEmpty() ||
-                root.findAccessibilityNodeInfosByText("东方公寓").isNotEmpty() ||
-                root.findAccessibilityNodeInfosByText("兰州交通大学").isNotEmpty() ||
-                root.findAccessibilityNodeInfosByText("切换签到范围").isNotEmpty()
+        val hasRangeKeywords = hasAnyVisibleText(root, listOf("确认", "东方公寓", "兰州交通大学", "切换签到范围"))
 
         val cancelNode = cancelNodes.firstOrNull { it.isVisibleToUser }
-        if (cancelNode != null && (hasRangeKeywords || root.findAccessibilityNodeInfosByText("拍照签到").isEmpty())) {
+        if (cancelNode != null && (hasRangeKeywords || !hasVisibleText(root, "拍照签到"))) {
             val r = Rect()
             cancelNode.getBoundsInScreen(r)
-            cancelNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             val tapX = if (r.centerX() > 0) r.centerX() else (width * 0.087f).toInt()
             val tapY = if (r.centerY() > 0) r.centerY() else (height * 0.690f).toInt()
-            RootUtil.execCommand("input tap $tapX $tapY")
+            if (!cancelNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                fastTap(tapX, tapY)
+            }
             SignAccessibilityService.log("👉 [自适应关闭] 探测到【切换签到范围】弹窗，已点击【取消】($tapX, $tapY)")
-            delay(500)
+            delay(350)
             return true
-        } else if (hasRangeKeywords && root.findAccessibilityNodeInfosByText("拍照签到").isEmpty()) {
-            // 无障碍树未扫描到取消节点时，向图三左上角取消坐标 (8.7%, 69.0%) 派发物理触控
+        } else if (hasRangeKeywords && !hasVisibleText(root, "拍照签到")) {
             val cancelX = (width * 0.087f).toInt()
             val cancelY = (height * 0.690f).toInt()
-            RootUtil.execCommand("input tap $cancelX $cancelY")
-            SignAccessibilityService.log("👉 [保底坐标关闭] 派发【切换签到范围】取消物理触控 ($cancelX, $cancelY)")
-            delay(500)
+            fastTap(cancelX, cancelY)
+            SignAccessibilityService.log("👉 [保底坐标关闭] 派发【切换签到范围】取消触控 ($cancelX, $cancelY)")
+            delay(350)
             return true
         }
         return false
     }
 
-    /**
-     * 等待并确认是否成功切入【真实签到详情页】(BrowsePageActivity)
-     */
     private suspend fun waitForSignDetailPage(timeoutMs: Long = 4000L): Boolean {
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < timeoutMs) {
-            val root = SignAccessibilityService.instance?.rootInActiveWindow
+            val root = getHydratedRoot()
             if (root != null && root.packageName == "com.wisedu.cpdaily") {
-                val hasError = root.findAccessibilityNodeInfosByText("For input string").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("undefined ~ undefined").isNotEmpty()
-                if (hasError) {
-                    SignAccessibilityService.log("⚠️ 检测到详情页异常 (参数失效或鉴权错误)，准备转备用通道...")
+                if (hasAnyVisibleText(root, listOf("For input string", "undefined ~ undefined"))) {
+                    SignAccessibilityService.log("⚠️ 检测到详情页参数异常，转备用通道...")
                     return false
                 }
-
-                val hasBrowseBar = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/browse_title_bar").isNotEmpty()
-                val hasSpecificSignTitle = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/tv_title")
-                    .any {
-                        val t = it.text?.toString() ?: ""
-                        t.contains("学生") || t.contains("每日签到") || t.contains("打卡")
-                    }
-                val hasSignContent = root.findAccessibilityNodeInfosByText("本专科学生每日签到打卡").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("拍照签到").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("已签到").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("去签到").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("签到范围").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("切换签到范围").isNotEmpty()
-
-                if (hasSignContent || (hasBrowseBar && hasSpecificSignTitle)) {
+                if (isOnSignDetailPage(root) && !hasVisibleText(root, "加载中")) {
                     val arrivedMs = System.currentTimeMillis() - start
                     SignAccessibilityService.log("⚡ 成功切入【真实签到详情页】！耗时: ${arrivedMs}ms")
                     return true
                 }
             }
-            delay(50)
+            SignAccessibilityService.awaitUiChange(60L)
         }
         return false
     }
 
-    /**
-     * 毫秒级进入【讯息 -> 辅导员通知】列表页并驻留
-     */
     private suspend fun stationAtCounselorNoticePage(width: Int, height: Int): Boolean {
         val startTime = System.currentTimeMillis()
         var lastActionTime = 0L
 
-        while (System.currentTimeMillis() - startTime < 10000L) {
-            val service = SignAccessibilityService.instance
-            val root = service?.rootInActiveWindow
-
+        while (System.currentTimeMillis() - startTime < 9000L) {
+            val root = SignAccessibilityService.safeRootInActiveWindow()
             if (root != null && root.packageName == "com.wisedu.cpdaily") {
-                // 1. 如果已经身处【辅导员通知】列表页 (ContainerActivity)，驻留成功！
                 val inCounselorPage = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rv_app_msg").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/title_name").any { it.text?.toString()?.contains("辅导员通知") == true }
+                    root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/title_name").any { it.text?.toString()?.contains("辅导员通知") == true }
 
                 if (inCounselorPage) {
-                    val cost = System.currentTimeMillis() - startTime
-                    SignAccessibilityService.log("📍 已成功驻留【辅导员通知】页面！耗时: ${cost}ms")
+                    SignAccessibilityService.log("📍 已进入【辅导员通知】页面！")
                     return true
                 }
 
                 val now = System.currentTimeMillis()
-
-                // 2. 如果停留在【讯息】列表页 (HomeActivity 中的 rv_con_list)
                 val inMessageList = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rv_con_list").isNotEmpty()
                 if (inMessageList) {
                     if (now - lastActionTime > 600L) {
-                        val counselorTitleNodes = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rc_title")
-                            .filter { it.text?.toString()?.contains("辅导员通知") == true }
-
-                        val targetItem = counselorTitleNodes.firstOrNull { it.isVisibleToUser }
+                        val targetItem = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rc_title")
+                            .firstOrNull { it.text?.toString()?.contains("辅导员通知") == true && it.isVisibleToUser }
                         if (targetItem != null) {
                             val rect = Rect()
                             targetItem.getBoundsInScreen(rect)
-                            targetItem.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            RootUtil.execCommand("input tap ${rect.centerX()} ${rect.centerY()}")
-                            SignAccessibilityService.log("👉 [预热] 点击【辅导员通知】(${rect.centerX()}, ${rect.centerY()})，进入列表中...")
-                            lastActionTime = now
-                            delay(600)
-                            continue
+                            if (!targetItem.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                fastTap(rect.centerX(), rect.centerY())
+                            }
                         } else {
-                            RootUtil.execCommand("input tap ${width * 0.50f} ${height * 0.209f}")
-                            SignAccessibilityService.log("👉 [预热保底] 模拟点击讯息列表首项...")
-                            lastActionTime = now
-                            delay(600)
-                            continue
+                            fastTap((width * 0.50f).toInt(), (height * 0.209f).toInt())
                         }
-                    }
-                    delay(50)
-                    continue
-                }
-
-                // 3. 如果在今日校园其他主 Tab (首页、服务、我的)，点击底栏【讯息】Tab
-                val inBottomNav = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/common_tab_layout").isNotEmpty()
-                if (inBottomNav) {
-                    if (now - lastActionTime > 600L) {
-                        val msgTabs = root.findAccessibilityNodeInfosByText("讯息")
-                            .ifEmpty { root.findAccessibilityNodeInfosByText("消息") }
-                        val msgTab = msgTabs.firstOrNull { it.isVisibleToUser }
-                        if (msgTab != null) {
-                            val rect = Rect()
-                            msgTab.getBoundsInScreen(rect)
-                            msgTab.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            RootUtil.execCommand("input tap ${rect.centerX()} ${rect.centerY()}")
-                        } else {
-                            RootUtil.execCommand("input tap ${width * 0.38f} ${height * 0.92f}")
-                        }
-                        SignAccessibilityService.log("👉 [预热] 点击底部【讯息】Tab...")
                         lastActionTime = now
                         delay(500)
                         continue
                     }
-                    delay(50)
+                    SignAccessibilityService.awaitUiChange(60L)
                     continue
                 }
 
-                // 4. 如果身处其他无关子页面，等待至少 1500ms 排除界面切换过渡期后，再派发 Back 键自愈
-                if (now - lastActionTime > 1500L) {
-                    SignAccessibilityService.log("↩️ [预热自愈] 当前身处非目标页面，派发返回键...")
+                val inBottomNav = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/common_tab_layout").isNotEmpty()
+                if (inBottomNav) {
+                    if (now - lastActionTime > 600L) {
+                        val msgTab = root.findAccessibilityNodeInfosByText("讯息")
+                            .ifEmpty { root.findAccessibilityNodeInfosByText("消息") }
+                            .firstOrNull { it.isVisibleToUser }
+                        if (msgTab != null) {
+                            val rect = Rect()
+                            msgTab.getBoundsInScreen(rect)
+                            if (!msgTab.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                fastTap(rect.centerX(), rect.centerY())
+                            }
+                        } else {
+                            fastTap((width * 0.38f).toInt(), (height * 0.92f).toInt())
+                        }
+                        lastActionTime = now
+                        delay(450)
+                        continue
+                    }
+                    SignAccessibilityService.awaitUiChange(60L)
+                    continue
+                }
+
+                if (now - lastActionTime > 1200L) {
                     RootUtil.execCommand("input keyevent 4")
                     lastActionTime = now
-                    delay(600)
+                    delay(500)
                     continue
                 }
             } else {
-                // 如果今日校园不在前台，尝试拉起
-                RootUtil.launchCpdaily(SignAccessibilityService.instance?.applicationContext ?: return false)
-                delay(600)
+                val ctx = SignAccessibilityService.instance?.applicationContext ?: return false
+                RootUtil.launchCpdaily(ctx)
+                delay(500)
             }
-            delay(40)
+            SignAccessibilityService.awaitUiChange(60L)
         }
         return false
     }
 
-    /**
-     * 在【辅导员通知】列表中毫秒级捕捉并点击最新签到条目，进入真实详情页
-     */
-    private suspend fun clickLatestSignItemAndEnterDetail(width: Int, height: Int, isSimulation: Boolean): Boolean {
+    private suspend fun clickLatestSignItemAndEnterDetail(width: Int, height: Int): Boolean {
         val startTime = System.currentTimeMillis()
         var clicked = false
         var clickTimestamp = 0L
 
-        while (System.currentTimeMillis() - startTime < 8000L) {
-            val service = SignAccessibilityService.instance
-            val root = service?.rootInActiveWindow
-
+        while (System.currentTimeMillis() - startTime < 7500L) {
+            val root = SignAccessibilityService.safeRootInActiveWindow()
             if (root != null && root.packageName == "com.wisedu.cpdaily") {
-                // 1. 严格检查是否已经真正进入【真实签到详情页】(BrowsePageActivity)
-                val hasBrowseBar = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/browse_title_bar").isNotEmpty()
-                val hasSpecificSignTitle = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/tv_title")
-                    .any {
-                        val t = it.text?.toString() ?: ""
-                        t.contains("学生") || t.contains("每日签到") || t.contains("打卡")
-                    }
-                val hasSignContent = root.findAccessibilityNodeInfosByText("本专科学生每日签到打卡").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("拍照签到").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("已签到").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("去签到").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("签到范围").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByText("切换签到范围").isNotEmpty()
-
-                if (hasSignContent || (hasBrowseBar && hasSpecificSignTitle)) {
+                if (isOnSignDetailPage(root) && !hasVisibleText(root, "非签到时间")) {
                     val arrivedMs = System.currentTimeMillis() - startTime
-                    SignAccessibilityService.log("⚡ 成功切入【真实签到详情页】！直达耗时: ${arrivedMs}ms")
+                    SignAccessibilityService.log("⚡ 备用通道切入【真实签到详情页】！耗时: ${arrivedMs}ms")
                     return true
                 }
 
-                // 2. 检查是否在辅导员通知列表中，点击最新签到条目
                 val inCounselorPage = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rv_app_msg").isNotEmpty() ||
-                        root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/title_name").any { it.text?.toString()?.contains("辅导员通知") == true }
+                    root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/title_name").any { it.text?.toString()?.contains("辅导员通知") == true }
 
                 if (inCounselorPage) {
                     if (!clicked || (System.currentTimeMillis() - clickTimestamp > 1200L)) {
@@ -698,73 +922,52 @@ object SprintSignEngine {
                         if (targetNode != null) {
                             val rect = Rect()
                             targetNode.getBoundsInScreen(rect)
-                            targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            targetNode.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-
-                            val tapX = rect.centerX().coerceIn(100, width - 100)
-                            val tapY = rect.centerY().coerceIn(350, height - 150)
-                            RootUtil.execCommand("input tap $tapX $tapY")
+                            val ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+                                (targetNode.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+                            if (!ok) {
+                                fastTap(rect.centerX().coerceIn(100, width - 100), rect.centerY().coerceIn(350, height - 150))
+                            }
                             clicked = true
                             clickTimestamp = System.currentTimeMillis()
-                            SignAccessibilityService.log("👉 [10ms 命中] 已点击最新签到条目 ($tapX, $tapY)，等待详情页呈现...")
-                            delay(500)
+                            delay(450)
                             continue
                         } else {
-                            // 辅导员通知列表保底点击最新项 (约 640, 2447)
-                            val fallbackX = (width * 0.50f).toInt()
-                            val fallbackY = (height * 0.88f).toInt()
-                            RootUtil.execCommand("input tap $fallbackX $fallbackY")
+                            fastTap((width * 0.50f).toInt(), (height * 0.88f).toInt())
                             clicked = true
                             clickTimestamp = System.currentTimeMillis()
-                            SignAccessibilityService.log("👉 [保底击发] 点击通知列表底部卡片 ($fallbackX, $fallbackY)...")
-                            delay(500)
+                            delay(450)
                             continue
                         }
                     }
                 } else {
-                    // 如果万一身处讯息列表，说明提前返回了，立即点击辅导员通知
                     val inMessageList = root.findAccessibilityNodeInfosByViewId("com.wisedu.cpdaily:id/rv_con_list").isNotEmpty()
                     if (inMessageList) {
-                        RootUtil.execCommand("input tap ${(width * 0.50f).toInt()} ${(height * 0.209f).toInt()}")
-                        delay(600)
+                        fastTap((width * 0.50f).toInt(), (height * 0.209f).toInt())
+                        delay(500)
                         continue
                     }
                 }
             } else {
-                RootUtil.launchCpdaily(SignAccessibilityService.instance?.applicationContext ?: return false)
-                delay(600)
+                val ctx = SignAccessibilityService.instance?.applicationContext ?: return false
+                RootUtil.launchCpdaily(ctx)
+                delay(500)
             }
-            delay(30)
+            SignAccessibilityService.awaitUiChange(50L)
         }
         return false
     }
 
-    private fun fallbackToRegularSign(context: Context) {
-        try {
-            SignAccessibilityService.log("🛡️ [自动降级兜底] 极速模式已切换至普通模式，正在杀后台重新冷启动保底完成打卡...")
-            RootUtil.forceStopCpdaily()
-            Thread.sleep(800)
-            RootUtil.launchCpdaily(context)
-            Thread.sleep(1500)
-            SignAccessibilityService.startTask()
-        } catch (e: Exception) {
-            Log.e(TAG, "fallbackToRegularSign error: ${e.message}", e)
-        }
-    }
-
     private fun finishSprintSuccess(context: Context, startTime: Long, actionStartTime: Long, isSimulation: Boolean) {
-        val totalMs = System.currentTimeMillis() - startTime
         val sprintCostMs = System.currentTimeMillis() - actionStartTime
         val secondsStr = String.format("%.2f", sprintCostMs / 1000.0)
 
         if (isSimulation) {
-            SignAccessibilityService.log("🏁 [演练完成] 极速直达详情页与准星校准耗时: $secondsStr 秒 (${sprintCostMs}ms)！")
+            SignAccessibilityService.log("🏁 [演练完成] 极速直达详情页与状态核验耗时: $secondsStr 秒 (${sprintCostMs}ms)！")
             NotificationHelper.sendSignSuccessNotification(context, "极速演练成功！直达详情页耗时: $secondsStr 秒")
         } else {
-            SignAccessibilityService.log("🏆 [冲榜成功！] 06:30 准点签到彻底完成！准点耗时: $secondsStr 秒 (${sprintCostMs}ms)，锁定第 1 名！")
+            SignAccessibilityService.log("🏆 [冲榜成功！] 06:30 准点签到彻底完成！准点耗时: $secondsStr 秒 (${sprintCostMs}ms)！")
             PrefsUtil.recordSignSuccess(context)
             NotificationHelper.sendSignSuccessNotification(context, "🏆 极速冲榜成功！准点打卡耗时 $secondsStr 秒")
         }
     }
 }
-

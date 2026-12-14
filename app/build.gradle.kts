@@ -15,8 +15,8 @@ configure<ApplicationExtension> {
         applicationId = "com.autosign.cpdaily"
         minSdk = 26
         targetSdk = 36
-        versionCode = 49
-        versionName = "1.3.1"
+        versionCode = 50
+        versionName = "1.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -48,7 +48,7 @@
     <string name="mode_skz_name">SKZ 模式</string>
 
     <string name="sign_start_time">签到开始时间</string>
-    <string name="sign_start_time_sub">极速模式根据此时间提前20秒预热并准点秒杀</string>
+    <string name="sign_start_time_sub">极速模式根据此时间提前25秒预热并准点秒杀</string>
     <string name="daily_sign_time">每日打卡时间</string>
     <string name="daily_sign_time_sub">普通模式准点打卡时间</string>
     <string name="modify_time">修改时间</string>
@@ -87,9 +87,9 @@
     <string name="mode_a11y_normal_title">无障碍 - 普通模式</string>
     <string name="mode_a11y_skz_title">无障碍 - SKZ 模式</string>
     <string name="mode_root_normal_desc">使用 Root 权限硬件级唤醒与指令解锁，走多重防错和多步校验打卡流程，稳扎稳打。</string>
-    <string name="mode_root_sprint_desc">专为争夺排行榜第 1 名打造！提前 20 秒开屏预热、GPS 保鲜、准点秒开、倒计时毫秒级提交。遇阻自动降级自愈。</string>
+    <string name="mode_root_sprint_desc">专为争夺排行榜第 1 名打造！提前 25 秒开屏预热、GPS 保鲜、WebView 预驻留、准点秒开与毫秒级提交。遇阻自动降级自愈。</string>
     <string name="mode_a11y_normal_desc">无需 Root 权限，通过 Android 原生辅助服务模拟人工点击和息屏自适应唤醒。适合绝大多数普通用户。</string>
     <string name="mode_a11y_skz_desc">通过 Shizuku ADB Shell 权限执行辅助打卡，兼顾免 Root 体验与 ADB 级调度稳定性。</string>
     <string name="mode_tip_prefix">💡 模式说明：%1$s</string>
-    <string name="sprint_time_sub_locked">极速模式根据开始时间提前20秒自动触发 (不可手动修改)</string>
+    <string name="sprint_time_sub_locked">极速模式根据开始时间提前25秒自动触发 (不可手动修改)</string>
 </resources>

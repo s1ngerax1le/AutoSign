@@ -12,6 +12,7 @@ import java.util.Calendar
 object AlarmScheduler {
     private const val TAG = "AutoSign_Scheduler"
     private const val REQUEST_CODE = 1001
+    const val SPRINT_PREWARM_SECONDS = 25
 
     fun scheduleDailyAlarm(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -22,14 +23,14 @@ object AlarmScheduler {
         val calendar = Calendar.getInstance().apply {
             timeInMillis = System.currentTimeMillis()
             if (mode.isSprint) {
-                // 极速冲榜模式：依据【签到开始时间】提前 20 秒 (例如 06:29:40) 唤醒并硬件解锁预热
+                // 极速冲榜模式：依据【签到开始时间】提前 25 秒 (例如 06:29:35) 唤醒并硬件解锁预热
                 val startHour = PrefsUtil.getSignStartHour(context)
                 val startMinute = PrefsUtil.getSignStartMinute(context)
                 set(Calendar.HOUR_OF_DAY, startHour)
                 set(Calendar.MINUTE, startMinute)
                 set(Calendar.SECOND, 0)
                 set(Calendar.MILLISECOND, 0)
-                add(Calendar.SECOND, -20)
+                add(Calendar.SECOND, -SPRINT_PREWARM_SECONDS)
             } else {
                 // 普通模式：依据设定的定时打卡时间准点唤醒
                 set(Calendar.HOUR_OF_DAY, hour)

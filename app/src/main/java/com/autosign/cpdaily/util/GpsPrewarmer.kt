@@ -2,12 +2,15 @@ package com.autosign.cpdaily.util
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.autosign.cpdaily.service.SignAccessibilityService
 
 /**
@@ -45,14 +48,25 @@ object GpsPrewarmer {
         isPrewarming = true
 
         try {
-            // 通过 Root 保障位置服务处于开启状态
+            // 通过 Root 保障位置服务处于开启状态，仅在未授权时才补授定位权限
             RootUtil.execCommand("cmd location set-location-enabled true", context)
+            if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                RootUtil.execCommand("pm grant com.autosign.cpdaily android.permission.ACCESS_FINE_LOCATION; pm grant com.autosign.cpdaily android.permission.ACCESS_COARSE_LOCATION", context)
+            }
+            val cpdailyHasFineLoc = try {
+                context.packageManager.checkPermission(android.Manifest.permission.ACCESS_FINE_LOCATION, "com.wisedu.cpdaily") == PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                true
+            }
+            if (!cpdailyHasFineLoc) {
+                RootUtil.execCommand("pm grant com.wisedu.cpdaily android.permission.ACCESS_FINE_LOCATION", context)
+            }
 
             val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             locationManager = lm
 
             if (lm != null) {
-                // 1. 同时监听 GPS 与 NETWORK 提供商
+                // 1. 同时监听 GPS、NETWORK 与 FUSED (Android 12+) 提供商
                 if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                     lm.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
@@ -75,7 +89,18 @@ object GpsPrewarmer {
                     Log.d(TAG, "已挂载 NETWORK_PROVIDER 预热监听")
                 }
 
-                SignAccessibilityService.log("🛰️ [硬件预热] 启动高精度 GPS 芯片锁定，保持经纬度星历热态缓存...")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+                    lm.requestLocationUpdates(
+                        LocationManager.FUSED_PROVIDER,
+                        500L,
+                        0f,
+                        locationListener,
+                        Looper.getMainLooper()
+                    )
+                    Log.d(TAG, "已挂载 FUSED_PROVIDER 预热监听")
+                }
+
+                SignAccessibilityService.log("🛰️ [硬件预热] 启动高精度 GPS/Fused 芯片锁定，保持经纬度星历热态缓存...")
             }
         } catch (e: Exception) {
             Log.e(TAG, "启动 GPS 预热失败: ${e.message}")

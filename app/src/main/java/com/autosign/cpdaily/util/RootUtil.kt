@@ -4,11 +4,21 @@ import android.os.Build
 import android.util.Log
 import com.autosign.cpdaily.service.SignAccessibilityService
 import java.io.BufferedReader
-import java.io.DataOutputStream
+import java.io.BufferedWriter
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 object RootUtil {
     private const val TAG = "AutoSign_Root"
+
+    private val shellLock = Any()
+    private val readExecutor = Executors.newSingleThreadExecutor()
+    private var suProcess: Process? = null
+    private var suWriter: BufferedWriter? = null
+    private var suReader: BufferedReader? = null
+    private var useMountMaster = true
 
     /**
      * 检查设备是否具备 Root 权限并已授权
@@ -52,36 +62,113 @@ object RootUtil {
         execCommand("am start -n com.autosign.cpdaily/.MainActivity")
     }
 
-    private fun execSuCommand(command: String): String {
-        return try {
-            // 使用 su -mm 跨越 Android 应用独立挂载空间，直达目标数据目录
-            val process = ProcessBuilder("su", "-mm", "-c", command)
-                .redirectErrorStream(true)
-                .start()
-            val text = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                process.waitFor(6, java.util.concurrent.TimeUnit.SECONDS)
-            } else {
-                process.waitFor()
-            }
-            if (text.contains("invalid option") || text.contains("unrecognized option")) {
-                // 若不支持 -mm 参数，降级至标准 su -c
-                val fallbackProcess = ProcessBuilder("su", "-c", command)
+    /**
+     * 预热常驻 Root Shell 管道，消除每次 execCommand 重复 fork su 的 ~250ms 开销
+     */
+    fun warmupShell(): Boolean {
+        return synchronized(shellLock) {
+            ensureShellLocked()
+        }
+    }
+
+    private fun destroyShellLocked() {
+        try {
+            suWriter?.close()
+        } catch (_: Exception) {}
+        try {
+            suReader?.close()
+        } catch (_: Exception) {}
+        try {
+            suProcess?.destroyForcibly()
+        } catch (_: Exception) {}
+        suWriter = null
+        suReader = null
+        suProcess = null
+    }
+
+    private fun ensureShellLocked(): Boolean {
+        val proc = suProcess
+        if (proc != null && proc.isAlive && suWriter != null && suReader != null) {
+            return true
+        }
+        destroyShellLocked()
+
+        val candidates = if (useMountMaster) listOf(arrayOf("su", "-mm"), arrayOf("su")) else listOf(arrayOf("su"))
+        for (cmdArgs in candidates) {
+            try {
+                val p = ProcessBuilder(*cmdArgs)
                     .redirectErrorStream(true)
                     .start()
-                val fallbackText = fallbackProcess.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    fallbackProcess.waitFor(6, java.util.concurrent.TimeUnit.SECONDS)
-                } else {
-                    fallbackProcess.waitFor()
+                val writer = BufferedWriter(OutputStreamWriter(p.outputStream, Charsets.UTF_8))
+                val reader = BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8))
+
+                val initToken = "__AUTOSIGN_INIT_${System.nanoTime()}__"
+                writer.write("echo $initToken\n")
+                writer.flush()
+
+                val initFuture = readExecutor.submit<String> {
+                    val sb = StringBuilder()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.contains(initToken)) break
+                        sb.append(line).append("\n")
+                    }
+                    sb.toString()
                 }
-                fallbackText
-            } else {
-                text
+                val initOut = initFuture.get(4, TimeUnit.SECONDS)
+                if (p.isAlive && !initOut.contains("invalid option", true) && !initOut.contains("unrecognized option", true)) {
+                    suProcess = p
+                    suWriter = writer
+                    suReader = reader
+                    if (cmdArgs.size == 1) useMountMaster = false
+                    Log.d(TAG, "Persistent root shell ready (${cmdArgs.joinToString(" ")})")
+                    return true
+                }
+                p.destroyForcibly()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to open root shell (${cmdArgs.joinToString(" ")}): ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "execSuCommand error: ${e.message}")
-            ""
+        }
+        return false
+    }
+
+    private fun execSuCommand(command: String): String {
+        synchronized(shellLock) {
+            for (attempt in 1..2) {
+                if (!ensureShellLocked()) {
+                    return ""
+                }
+                val writer = suWriter ?: continue
+                val reader = suReader ?: continue
+                val token = "__AUTOSIGN_EOF_${System.nanoTime()}__"
+                try {
+                    writer.write(command)
+                    writer.write("\necho $token\n")
+                    writer.flush()
+
+                    val future = readExecutor.submit<String> {
+                        val sb = StringBuilder()
+                        var sawToken = false
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.contains(token)) {
+                                sawToken = true
+                                break
+                            }
+                            sb.append(line).append("\n")
+                        }
+                        if (!sawToken && sb.isEmpty()) {
+                            throw IllegalStateException("Shell stream closed unexpectedly")
+                        }
+                        sb.toString()
+                    }
+                    return future.get(6, TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    Log.w(TAG, "execSuCommand attempt $attempt error: ${e.message}")
+                    destroyShellLocked()
+                }
+            }
+            return ""
         }
     }
 
@@ -181,18 +268,18 @@ object RootUtil {
             }
 
             val cmdBuilder = StringBuilder()
-            // 依次击发各数字键 (100ms 间隔确保触控驱动稳定接收)
+            // 依次击发各数字键 (60ms 间隔兼顾高速与触控驱动稳定接收)
             for (c in pin) {
                 val coords = getCoords(c)
                 if (coords != null) {
-                    cmdBuilder.append("input tap ${coords.first} ${coords.second}; sleep 0.1; ")
+                    cmdBuilder.append("input tap ${coords.first} ${coords.second}; sleep 0.06; ")
                 }
             }
             // 提交：点击确认 Enter 键 + 发送 KEYCODE_ENTER 双通道确保立刻提交解锁
             cmdBuilder.append("input tap $col3X $row4Y; sleep 0.05; input keyevent 66")
 
             execCommand(cmdBuilder.toString(), context)
-            Thread.sleep(600)
+            Thread.sleep(400)
         } else {
             // 免密模式：解散锁屏与发送 MENU 键
             SignAccessibilityService.log("🔓 [解锁步骤 3/3] 免密模式：解散锁屏与发送 MENU 键 (未配置 PIN)")
@@ -202,29 +289,44 @@ object RootUtil {
     }
 
     /**
-     * 启动今日校园 App (多通道保障拉起)
+     * 启动今日校园 App (精准 am start，仅在失败时降级 monkey)
      */
     fun launchCpdaily(context: android.content.Context? = null) {
         Log.d(TAG, "Launching 今日校园...")
-        // 通道 1: 通过 resolved ComponentName 执行 am start
         try {
             context?.let { ctx ->
                 val intent = ctx.packageManager.getLaunchIntentForPackage("com.wisedu.cpdaily")
                 val component = intent?.component?.flattenToString()
                 if (!component.isNullOrBlank()) {
-                    execCommand("am start -n $component -a android.intent.action.MAIN -c android.intent.category.LAUNCHER")
+                    val out = execCommand("am start -n $component -a android.intent.action.MAIN -c android.intent.category.LAUNCHER")
+                    if (!out.contains("Error", ignoreCase = true)) {
+                        return
+                    }
                 }
-                // 在应用上下文也派发一次
-                intent?.apply {
-                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                }?.let { ctx.startActivity(it) }
             }
         } catch (e: Exception) {
             Log.w(TAG, "PackageManager launch warning: ${e.message}")
         }
 
-        // 通道 2: monkey 通用包名拉起兜底
+        // 仅当组件解析或 am start 失败时，才用 monkey 兜底
         execCommand("monkey -p com.wisedu.cpdaily -c android.intent.category.LAUNCHER 1")
+    }
+
+    /**
+     * 预热系统相机与 cameraserver HAL (显式包名拉起，避免弹出系统应用选择器)
+     */
+    fun prewarmCameraHal(context: android.content.Context? = null) {
+        try {
+            val component = context?.packageManager
+                ?.getLaunchIntentForPackage("com.android.camera")
+                ?.component
+                ?.flattenToString()
+            if (!component.isNullOrBlank()) {
+                execCommand("am start -n $component >/dev/null 2>&1")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "prewarmCameraHal warning: ${e.message}")
+        }
     }
 
     /**

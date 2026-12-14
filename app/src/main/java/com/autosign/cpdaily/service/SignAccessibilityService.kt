@@ -21,6 +21,9 @@ import com.autosign.cpdaily.util.RootUtil
 import com.autosign.cpdaily.util.ScreenRecorder
 import com.autosign.cpdaily.util.SprintSignEngine
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -39,6 +42,28 @@ class SignAccessibilityService : AccessibilityService() {
         private var taskJob: Job? = null
         var logListener: ((String) -> Unit)? = null
 
+        @Volatile
+        var lastWindowPackage: String = ""
+
+        @Volatile
+        var lastWindowClass: String = ""
+
+        val uiEventFlow = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+
+        suspend fun awaitUiChange(timeoutMs: Long) {
+            withTimeoutOrNull(timeoutMs) {
+                uiEventFlow.first()
+            }
+        }
+
+        suspend fun safeRootInActiveWindow(): AccessibilityNodeInfo? =
+            withContext(Dispatchers.Main.immediate) {
+                instance?.rootInActiveWindow
+            }
+
         fun log(msg: String) {
             val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             val logStr = "[$time] $msg"
@@ -55,9 +80,13 @@ class SignAccessibilityService : AccessibilityService() {
             if (instance != null) {
                 instance?.launchSignPipeline()
             } else {
-                log("🔄 检测到无障碍服务未绑定，正在通过 Root 静默激活...")
+                log("🔄 检测到无障碍服务未绑定，正在静默激活...")
                 CoroutineScope(Dispatchers.IO).launch {
-                    RootUtil.enableAccessibilityService()
+                    if (AdbUtil.isShizukuPermissionGranted()) {
+                        AdbUtil.enableAccessibilityService()
+                    } else {
+                        RootUtil.enableAccessibilityService()
+                    }
                     delay(1200)
                     if (instance != null) {
                         instance?.launchSignPipeline()
@@ -66,6 +95,27 @@ class SignAccessibilityService : AccessibilityService() {
                     }
                 }
             }
+        }
+
+        suspend fun executeSignPipelineSuspend(context: Context, manageRecording: Boolean = false): Boolean {
+            if (instance == null) {
+                val mode = PrefsUtil.getWorkMode(context)
+                if (mode.isSkz && AdbUtil.isShizukuPermissionGranted()) {
+                    AdbUtil.enableAccessibilityService()
+                } else if (mode.isRoot || RootUtil.isRootAvailable()) {
+                    RootUtil.enableAccessibilityService()
+                }
+                val startWait = System.currentTimeMillis()
+                while (instance == null && System.currentTimeMillis() - startWait < 3000L) {
+                    delay(150)
+                }
+            }
+            val service = instance
+            if (service == null) {
+                log("❌ 无障碍服务未能就绪，无法执行保底打卡流水线")
+                return false
+            }
+            return service.executeSignPipelineInternal(manageRecording = manageRecording)
         }
 
         fun resetTask() {
@@ -104,7 +154,16 @@ class SignAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 无障碍事件监听
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            event.packageName?.toString()?.takeIf { it.isNotBlank() }?.let { lastWindowPackage = it }
+            event.className?.toString()?.takeIf { it.isNotBlank() }?.let { lastWindowClass = it }
+        }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            uiEventFlow.tryEmit(Unit)
+        }
     }
 
     /**
@@ -161,71 +220,83 @@ class SignAccessibilityService : AccessibilityService() {
     fun launchSignPipeline() {
         taskJob?.cancel()
         taskJob = serviceScope.launch {
-            isTaskRunning = true
-            try {
-                if (PrefsUtil.isRecordScreenEnabled(applicationContext)) {
-                    ScreenRecorder.startRecording(applicationContext)
+            executeSignPipelineInternal(manageRecording = true)
+        }
+    }
+
+    private suspend fun executeSignPipelineInternal(manageRecording: Boolean): Boolean = coroutineScope {
+        isTaskRunning = true
+        var succeeded = false
+        try {
+            if (manageRecording && PrefsUtil.isRecordScreenEnabled(applicationContext)) {
+                ScreenRecorder.startRecording(applicationContext)
+            }
+
+            if (PrefsUtil.isPreviewExpired(applicationContext)) {
+                log("❌ [已达使用上限] 已签到 5 天，预览版已停用。请更新正式版！")
+                showToast("已签到 5 天，预览版已停用，请更新正式版")
+                NotificationHelper.sendSignFailureNotification(applicationContext, "已签到 5 天，预览版已停用，请更新正式版以继续自动打卡！")
+                return@coroutineScope false
+            }
+
+            // 清理旧通知，防止历史成功通知内容干扰成功凭证探测
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancelAll()
+
+            val maxRetries = PrefsUtil.getMaxRetries(applicationContext)
+            log("🚀 [s1ngerAutoSign] 自动化打卡流水线启动！(失败重试上限: $maxRetries 次)")
+            showToast("打卡流水线启动，等待开屏...")
+
+            for (attempt in 1..maxRetries) {
+                if (!isActive) break
+                log("📍 [第 $attempt/$maxRetries 次尝试] 开始执行今日校园打卡...")
+                succeeded = executeSingleAttempt(attempt, maxRetries)
+                if (succeeded) {
+                    log("🎉 [打卡成功] 第 $attempt 次尝试打卡彻底完成！")
+                    PrefsUtil.recordSignSuccess(applicationContext)
+                    NotificationHelper.sendSignSuccessNotification(applicationContext, "今日校园自动签到成功！")
+                    break
                 }
 
-                if (PrefsUtil.isPreviewExpired(applicationContext)) {
-                    log("❌ [已达使用上限] 已签到 5 天，预览版已停用。请更新正式版！")
-                    showToast("已签到 5 天，预览版已停用，请更新正式版")
-                    NotificationHelper.sendSignFailureNotification(applicationContext, "已签到 5 天，预览版已停用，请更新正式版以继续自动打卡！")
-                    return@launch
-                }
-
-                // 清理旧通知，防止历史成功通知内容干扰成功凭证探测
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                nm?.cancelAll()
-
-                val maxRetries = PrefsUtil.getMaxRetries(applicationContext)
-                log("🚀 [s1ngerAutoSign] 自动化打卡流水线启动！(失败重试上限: $maxRetries 次)")
-                showToast("打卡流水线启动，等待开屏...")
-
-                var succeeded = false
-                for (attempt in 1..maxRetries) {
-                    if (!isActive) break
-                    log("📍 [第 $attempt/$maxRetries 次尝试] 开始执行今日校园打卡...")
-                    succeeded = executeSingleAttempt(attempt, maxRetries)
-                    if (succeeded) {
-                        log("🎉 [打卡成功] 第 $attempt 次尝试打卡彻底完成！")
-                        PrefsUtil.recordSignSuccess(applicationContext)
-                        NotificationHelper.sendSignSuccessNotification(applicationContext, "今日校园自动签到成功！")
-                        break
-                    }
-
-                    if (attempt < maxRetries) {
-                        log("⚠️ [第 $attempt 次尝试失败] 某个步骤未如期达成！正在强制杀掉今日校园后台并在 2.5 秒后重启重试...")
-                        showToast("步骤异常，杀后台重启重试 ($attempt/$maxRetries)...")
+                if (attempt < maxRetries) {
+                    log("⚠️ [第 $attempt 次尝试失败] 某个步骤未如期达成！正在强制杀掉今日校园后台并在 2.5 秒后重启重试...")
+                    showToast("步骤异常，杀后台重启重试 ($attempt/$maxRetries)...")
+                    val currentMode = PrefsUtil.getWorkMode(applicationContext)
+                    if (currentMode.isSkz) {
+                        AdbUtil.forceStopCpdaily()
+                        delay(2500)
+                        if (!isActive) break
+                        AdbUtil.launchCpdaily(applicationContext)
+                    } else {
                         RootUtil.forceStopCpdaily()
                         delay(2500)
                         if (!isActive) break
                         RootUtil.launchCpdaily(applicationContext)
-                        delay(4500)
                     }
+                    delay(4500)
                 }
-
-                if (!succeeded) {
-                    log("❌ [流程终止] 已连续重试 $maxRetries 次均未能确认签到成功，发送系统通知报警！")
-                    showToast("⚠️ 打卡连续 $maxRetries 次失败，请导出日志发给开发者")
-                    NotificationHelper.sendSignFailureNotification(applicationContext, "已重试 $maxRetries 次仍未检测到签到成功凭据")
-                }
-
-                delay(1500)
-                finishTaskAndCleanUp(succeeded)
-
-            } catch (e: CancellationException) {
-                log("ℹ️ 打卡任务已取消")
-            } catch (e: Exception) {
-                log("❌ 打卡流水线异常: ${e.message}")
-                NotificationHelper.sendSignFailureNotification(applicationContext, "执行异常: ${e.message}")
-            } finally {
-                if (PrefsUtil.isRecordScreenEnabled(applicationContext)) {
-                    ScreenRecorder.stopRecording(applicationContext)
-                }
-                isTaskRunning = false
             }
+
+            if (!succeeded) {
+                log("❌ [流程终止] 已连续重试 $maxRetries 次均未能确认签到成功，发送系统通知报警！")
+                showToast("⚠️ 打卡连续 $maxRetries 次失败，请导出日志发给开发者")
+                NotificationHelper.sendSignFailureNotification(applicationContext, "已重试 $maxRetries 次仍未检测到签到成功凭据")
+            }
+
+            delay(1500)
+            finishTaskAndCleanUp(succeeded)
+        } catch (e: CancellationException) {
+            log("ℹ️ 打卡任务已取消")
+        } catch (e: Exception) {
+            log("❌ 打卡流水线异常: ${e.message}")
+            NotificationHelper.sendSignFailureNotification(applicationContext, "执行异常: ${e.message}")
+        } finally {
+            if (manageRecording && PrefsUtil.isRecordScreenEnabled(applicationContext)) {
+                ScreenRecorder.stopRecording(applicationContext)
+            }
+            isTaskRunning = false
         }
+        return@coroutineScope succeeded
     }
 
     private fun getRealDisplaySize(): Pair<Int, Int> {
@@ -508,12 +579,8 @@ class SignAccessibilityService : AccessibilityService() {
         val shutterX = width * 0.4956f
         val shutterY = height * 0.8566f
         log("👉 触发快门物理自适应触控 (物理坐标 ${shutterX.toInt()}, ${shutterY.toInt()})...")
-        adaptiveClick(shutterX, shutterY)
-        val currentMode = PrefsUtil.getWorkMode(this@SignAccessibilityService)
-        if (currentMode.isRoot) {
-            RootUtil.triggerCameraShutter()
-        } else if (currentMode.isSkz) {
-            AdbUtil.keyevent(25)
+        if (!shutterClicked) {
+            adaptiveClick(shutterX, shutterY)
         }
 
         log("⏳ 快门已按下，等待照片生成并进入确认预览界面 (3.0 秒)...")
@@ -624,11 +691,16 @@ class SignAccessibilityService : AccessibilityService() {
      */
     private suspend fun adaptiveClick(x: Float, y: Float): Boolean {
         val mode = PrefsUtil.getWorkMode(this)
-        return if (mode.isRoot) {
-            RootUtil.tap(x.toInt(), y.toInt())
-            true
-        } else {
-            NonRootUtil.dispatchClickAsync(this, x, y, durationMs = 120L)
+        return when {
+            mode.isRoot -> {
+                RootUtil.tap(x.toInt(), y.toInt())
+                true
+            }
+            mode.isSkz -> {
+                AdbUtil.tap(x.toInt(), y.toInt())
+                true
+            }
+            else -> NonRootUtil.dispatchClickAsync(this, x, y, durationMs = 120L)
         }
     }
 
@@ -760,25 +832,37 @@ class SignAccessibilityService : AccessibilityService() {
             val savePath = "/sdcard/AutoSign/sign_success_$timestamp.png"
             if (mode.isRoot) {
                 RootUtil.takeScreenshot(savePath)
+                log("💾 官方打卡成功凭据截图已存至: $savePath")
+            } else if (mode.isSkz) {
+                AdbUtil.execCommand("mkdir -p /sdcard/AutoSign && screencap -p $savePath")
+                log("💾 官方打卡成功凭据截图已存至: $savePath")
             } else {
                 NonRootUtil.takeScreenshot(this)
+                log("💾 已触发系统截屏存证 (保存至系统相册 Screenshots 目录)")
+                delay(1800)
             }
-            log("💾 官方打卡成功凭据截图已存至: $savePath")
         } else {
             log("⚠️ 打卡未成功，保存现场异常截图以供排查...")
             val savePath = "/sdcard/AutoSign/sign_fail_$timestamp.png"
             if (mode.isRoot) {
                 RootUtil.takeScreenshot(savePath)
+                log("📁 现场异常截图已留存: $savePath")
+            } else if (mode.isSkz) {
+                AdbUtil.execCommand("mkdir -p /sdcard/AutoSign && screencap -p $savePath")
+                log("📁 现场异常截图已留存: $savePath")
             } else {
                 NonRootUtil.takeScreenshot(this)
+                log("📁 已触发系统异常截屏存证 (保存至系统相册 Screenshots 目录)")
+                delay(1800)
             }
-            log("📁 现场异常截图已留存: $savePath")
         }
 
         delay(1000)
         log("🔒 执行自动息屏...")
         if (mode.isRoot) {
             RootUtil.lockScreen()
+        } else if (mode.isSkz) {
+            AdbUtil.lockScreen()
         } else {
             NonRootUtil.lockScreen(this)
         }

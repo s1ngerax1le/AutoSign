@@ -27,32 +27,36 @@ object PushSniffer {
     ): String? {
         val sqliteBin = if (java.io.File("/system/bin/sqlite3").exists()) "/system/bin/sqlite3" else "sqlite3"
 
-        // 通道 1: 直查 pushsdk.db (个推长连接消息库，写入最早，比应用层 cache 快 700ms 左右)
+        // 单次合并查询 pushsdk.db (个推长连接库) 与 cache (应用消息缓存库)，配合常驻 su 管道实现 <15ms 轮询
         try {
-            val pushCmd = "echo \"SELECT createtime, msgextra FROM message ORDER BY id DESC LIMIT 3;\" | $sqliteBin /data/data/com.wisedu.cpdaily/databases/pushsdk.db"
-            val result = RootUtil.execCommandWithOutput(pushCmd)
-            Log.d(TAG, "pushsdk query output length: ${result.length}, raw: [${result.trim()}]")
-            val url = parsePushsdkOutput(result, minTimestampMs, isSimulation)
-            if (!url.isNullOrBlank()) {
-                context?.let { PrefsUtil.saveLastSignUrl(it, url) }
-                return url
+            val combinedCmd = "$sqliteBin /data/data/com.wisedu.cpdaily/databases/pushsdk.db \"SELECT 'P|' || createtime || '|' || CAST(msgextra AS TEXT) FROM message ORDER BY id DESC LIMIT 3;\" 2>/dev/null; " +
+                "$sqliteBin /data/data/com.wisedu.cpdaily/databases/cache \"SELECT 'C|' || time || '|' || value FROM cache WHERE key = 'app_message' ORDER BY _id DESC LIMIT 3;\" 2>/dev/null"
+            val result = RootUtil.execCommandWithOutput(combinedCmd)
+            if (result.isNotBlank()) {
+                val lines = result.trim().split("\n")
+                val pushLines = StringBuilder()
+                val cacheLines = StringBuilder()
+                for (rawLine in lines) {
+                    val trimmed = rawLine.trim()
+                    if (trimmed.startsWith("P|")) {
+                        pushLines.append(trimmed.removePrefix("P|")).append("\n")
+                    } else if (trimmed.startsWith("C|")) {
+                        cacheLines.append(trimmed.removePrefix("C|")).append("\n")
+                    }
+                }
+                val pushUrl = parsePushsdkOutput(pushLines.toString(), minTimestampMs, isSimulation)
+                if (!pushUrl.isNullOrBlank()) {
+                    context?.let { PrefsUtil.saveLastSignUrl(it, pushUrl) }
+                    return pushUrl
+                }
+                val cacheUrl = parseCacheOutput(cacheLines.toString(), minTimestampMs, isSimulation)
+                if (!cacheUrl.isNullOrBlank()) {
+                    context?.let { PrefsUtil.saveLastSignUrl(it, cacheUrl) }
+                    return cacheUrl
+                }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "直查 pushsdk.db 异常: ${e.message}")
-        }
-
-        // 通道 2: 直查 cache 库 (今日校园消息缓存库，key = 'app_message')
-        try {
-            val cacheCmd = "echo \"SELECT time, value FROM cache WHERE key = 'app_message' ORDER BY _id DESC LIMIT 3;\" | $sqliteBin /data/data/com.wisedu.cpdaily/databases/cache"
-            val result = RootUtil.execCommandWithOutput(cacheCmd)
-            Log.d(TAG, "cache query output length: ${result.length}, raw: [${result.trim()}]")
-            val url = parseCacheOutput(result, minTimestampMs, isSimulation)
-            if (!url.isNullOrBlank()) {
-                context?.let { PrefsUtil.saveLastSignUrl(it, url) }
-                return url
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "直查 cache 库异常: ${e.message}")
+            Log.w(TAG, "合并查询 pushsdk/cache 异常: ${e.message}")
         }
 
         // 通道 3: 若为演练模式且数据库暂时没读到，兜底使用上次持久化成功的链接
@@ -68,7 +72,7 @@ object PushSniffer {
         return null
     }
 
-    private val SIGN_URL_REGEX = Regex("""https?://[^\s"'\\}]+(?:sign|counselor)[^\s"'\\}]+""")
+    private val SIGN_URL_REGEX = Regex("""https?://[^\s"'\\}]+(?:wec-counselor-sign-apps|signInstanceWid|signWid|signBody)[^\s"'\\}]+""")
 
     private fun parsePushsdkOutput(output: String?, minTimestampMs: Long, isSimulation: Boolean): String? {
         if (output.isNullOrBlank()) return null

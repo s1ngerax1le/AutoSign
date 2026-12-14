@@ -260,7 +260,7 @@ class MainActivity : AppCompatActivity() {
                     set(Calendar.HOUR_OF_DAY, signStartHour)
                     set(Calendar.MINUTE, signStartMinute)
                     set(Calendar.SECOND, 0)
-                    add(Calendar.SECOND, -20)
+                    add(Calendar.SECOND, -AlarmScheduler.SPRINT_PREWARM_SECONDS)
                 }
                 String.format(
                     "%02d:%02d:%02d",
@@ -486,7 +486,11 @@ class MainActivity : AppCompatActivity() {
                         SignAccessibilityService.resetTask()
                         isTaskRunning = false
                         lifecycleScope.launch(Dispatchers.IO) {
-                            RootUtil.forceStopCpdaily()
+                            if (workMode.isSkz) {
+                                AdbUtil.forceStopCpdaily()
+                            } else {
+                                RootUtil.forceStopCpdaily()
+                            }
                             withContext(Dispatchers.Main) {
                                 refreshSystemState(false)
                             }
@@ -590,7 +594,7 @@ class MainActivity : AppCompatActivity() {
                                     appendLog(
                                         "⏰ 已更新签到开始时间为 ${
                                             String.format("%02d:%02d", hourOfDay, minute)
-                                        } (极速模式将提前20秒预热)"
+                                        } (极速模式将提前${AlarmScheduler.SPRINT_PREWARM_SECONDS}秒预热)"
                                     )
                                 }
                             },
@@ -815,14 +819,14 @@ class MainActivity : AppCompatActivity() {
     ) {
         val heroState = when {
             isExpired -> HeroCardState.ERROR
-            isTaskRunning || (alarmEnabled && (isA11yActive || workMode.isRoot)) -> HeroCardState.ACTIVE
+            isTaskRunning || (alarmEnabled && (isA11yActive || workMode.isRoot || (workMode.isSkz && isShizukuGranted))) -> HeroCardState.ACTIVE
             else -> HeroCardState.INACTIVE
         }
 
         val heroTitle = when {
             isExpired -> stringResource(R.string.status_expired)
             isTaskRunning -> stringResource(R.string.status_running)
-            alarmEnabled && (isA11yActive || workMode.isRoot) -> stringResource(R.string.status_working)
+            alarmEnabled && (isA11yActive || workMode.isRoot || (workMode.isSkz && isShizukuGranted)) -> stringResource(R.string.status_working)
             else -> stringResource(R.string.status_idle)
         }
 

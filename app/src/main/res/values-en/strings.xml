@@ -48,7 +48,7 @@
     <string name="mode_skz_name">SKZ Mode</string>
 
     <string name="sign_start_time">Sign-in Start Time</string>
-    <string name="sign_start_time_sub">Sprint mode warms up 20s prior and triggers at this time</string>
+    <string name="sign_start_time_sub">Sprint mode warms up 25s prior and triggers at this time</string>
     <string name="daily_sign_time">Daily Scheduled Time</string>
     <string name="daily_sign_time_sub">Scheduled sign-in time for standard modes</string>
     <string name="modify_time">Change</string>
@@ -87,9 +87,9 @@
     <string name="mode_a11y_normal_title">Accessibility - Standard</string>
     <string name="mode_a11y_skz_title">Accessibility - SKZ</string>
     <string name="mode_root_normal_desc">Uses Root hardware wake-up and instant PIN unlock, with rigorous multi-step validation. Reliable and steady.</string>
-    <string name="mode_root_sprint_desc">Built to conquer #1! 20s screen-on warmup, fresh GPS, on-time instant launch, millisecond submission. Auto-fallbacks on failure.</string>
+    <string name="mode_root_sprint_desc">Built to conquer #1! 25s screen-on &amp; WebView warmup, fresh GPS, on-time instant launch, millisecond submission. Auto-fallbacks on failure.</string>
     <string name="mode_a11y_normal_desc">No Root needed. Uses Android Accessibility to simulate taps and wake-up. Suitable for standard devices.</string>
     <string name="mode_a11y_skz_desc">Runs via Shizuku ADB Shell for rootless privilege and high scheduling stability.</string>
     <string name="mode_tip_prefix">💡 Mode Info: %1$s</string>
-    <string name="sprint_time_sub_locked">Auto-triggers 20s prior based on start time (Locked)</string>
+    <string name="sprint_time_sub_locked">Auto-triggers 25s prior based on start time (Locked)</string>
 </resources>
